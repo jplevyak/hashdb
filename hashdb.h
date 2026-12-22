@@ -18,6 +18,11 @@
 
 class HashDB {
  public:
+  // When a write or remove returns (or calls back):
+  //   Async: it is visible to reads, and will be made durable within several seconds.
+  //   Flush: it is durable, having been written immediately.
+  //   Sync: it is durable, after waiting up to sync_wait_msec_ for the disk to be idle in
+  //     order to share the write with others.
   enum class SyncMode { Async, Flush, Sync };
 
   struct Extent {
@@ -43,15 +48,18 @@ class HashDB {
   int open(int options = 0);  // Open all slices.
 
   // Read the set of chunks associated with the given key.
-  // Returned chunks are free'd with free_chunk().
+  // Returned chunks are free'd with free_chunk(), including any returned along with an error.
   // Returns 0 on success, 1 on a miss, -1 on an error.
   int read(uint64_t key, std::vector<Extent> &hit);
   int read(uint64_t key, ReadCallback callback, bool immediate_miss = false);
 
   // Write a continguous block of data and associate with the given key(s).
   // When a callback is provided, "data" and "keys" must be valid
-  //   till the callback is called.
-  // Returns 0 on success, -1 on an error.
+  //   till the callback is called.  Without a callback they are copied before returning.
+  // Returns 0 on success, -1 on an error: the value is too large (> write_buffer_size_ with
+  //   overhead), the index has no space for a key, or a write to disk has failed.
+  // Async writes return before the data is on disk.  If writing it then fails, those
+  //   values are lost and all later writes, removes and close() return an error.  Reopen to recover.
   int write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback = nullptr,
             SyncMode mode = SyncMode::Async);
   int write(uint64_t *key, int nkeys, const void *data, int len, WriteCallback callback = nullptr,
@@ -72,7 +80,9 @@ class HashDB {
   // int next(uint64_t key, void *old_data, Callback *callback, bool immediate_miss = false); // Deprecated/Unused?
 
   int get_keys(void *old_data, std::vector<uint64_t> &keys);
-  int close();             // Close all slices.
+  // Close all slices, after completing outstanding asynchronous operations if the thread pool is not the user's.
+  // Returns non-zero if data could not be saved.
+  int close();
   int free_chunk(void *);  // Free a chunk returned by read().
 
   // Config variables           defaults

@@ -7,6 +7,7 @@
 #include "slice.h"
 #include "prime.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <assert.h>
@@ -51,7 +52,6 @@ Gen::Gen(Slice *aslice, int aigen) {
 
   for (int i = 0; i < LOG_BUFFERS; i++) lbuf_[i].init(this, i);
   for (int i = 0; i < WRITE_BUFFERS; i++) wbuf_[i].init(this, i);
-  lookaside_.resize(1024);
 #ifdef DEBUG_LOG
   init_debug_log();
 #endif
@@ -63,6 +63,22 @@ inline ssize_t Gen::pwrite(int fd, const void *buf, size_t count, off_t offset) 
     return ::pwrite(fd, buf, count, offset);
   } else
     return count;
+}
+
+// Make completed writes durable.  Call without the lock.
+int Gen::datasync() {
+  if (hdb()->read_only_ || !::fdatasync(slice_->fd_)) return 0;
+  // The state of the unsynced writes is now unknown, retrying does not help.
+  hdb()->err("unable to sync, errno %d gen %d '%s'", errno, igen_, slice_->pathname_);
+  io_error_ = true;
+  return -1;
+}
+
+// Wait for a change in state.  The caller holds the lock.
+void Gen::wait() {
+  std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
+  write_condition_.wait(lock);
+  lock.release();
 }
 
 inline ssize_t Gen::pread(int fd, void *buf, size_t count, off_t offset) {
@@ -97,6 +113,7 @@ const static char *DEBUG_LOG_TYPE_NAME[] = {"empty ", "set   ", "delete ", "ins 
                                             "del la", "inskey", "delkey",  "write "};
 
 void Gen::dump_debug_log() {
+  if (!debug_log_) return;  // only with DEBUG_LOG
   char *p = debug_log_;
   while (p - debug_log_ + sizeof(DebugLogEntry) < DEBUG_LOG_SIZE) {
     DebugLogEntry *e = (DebugLogEntry *)p;
@@ -113,7 +130,7 @@ void Gen::alloc_header() {
   memset(sync_header_, 0, SAFE_BLOCK_SIZE);
 }
 
-void Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
+int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
   if (!asize) {
     uint64_t tmp = slice_->size_;
     tmp = ROUND_DOWN_SAFE_BLOCK_SIZE(tmp / slice_->gen_.size());
@@ -122,6 +139,10 @@ void Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
     asize = tmp;
   }
   size_ = asize;
+  if (size_ < 2 * SAFE_BLOCK_SIZE || !data_per_index) {
+    hdb()->err("invalid size for gen %d '%s'", igen_, slice_->pathname_);
+    return -1;
+  }
   if (slice_->is_raw_)  // don't overwrite MBR
     header_offset_ = SAFE_BLOCK_SIZE;
   else
@@ -129,7 +150,7 @@ void Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
   header_offset_ += size_ * igen_;
   // compute buckets
   uint64_t s = size_;
-  s -= SAFE_BLOCK_SIZE;  // header + footer
+  s -= SAFE_BLOCK_SIZE;  // header
   uint64_t i = s / data_per_index;
   int sectors = i / ELEMENTS_PER_SECTOR;
   buckets_ = sectors * BUCKETS_PER_SECTOR;
@@ -150,14 +171,18 @@ void Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
   log_offset_[1] = log_offset_[0] + log_size_;
   data_offset_ = log_offset_[1] + log_size_;
   // compute data length
-  data_size_ = s - header_offset_ - SAFE_BLOCK_SIZE - index_size_ - log_size_;
-  data_size_ = ROUND_DOWN_SAFE_BLOCK_SIZE(data_size_);
-  assert(data_size_ >= hdb()->write_buffer_size_);
+  uint64_t overhead = data_offset_ - header_offset_;  // header, index and both logs
+  if (size_ < overhead + hdb()->write_buffer_size_) {
+    hdb()->err("size too small for gen %d '%s'", igen_, slice_->pathname_);
+    return -1;
+  }
+  data_size_ = ROUND_DOWN_SAFE_BLOCK_SIZE(size_ - overhead);
   // printf("index_size = %llu data_size = %llu data_offset = %llu\n", index_size_, data_size_, data_offset_);
+  return 0;
 }
 
-void Gen::init_header() {
-  compute_sizes();
+int Gen::init_header() {
+  if (compute_sizes(0, hdb()->init_data_per_index_)) return -1;
   // setup header
   alloc_header();
   header_->magic_ = HDB_MAGIC;
@@ -172,6 +197,7 @@ void Gen::init_header() {
   header_->size_ = size_;
   header_->generations_ = slice_->gen_.size();
   memcpy(sync_header_, header_, SAFE_BLOCK_SIZE);
+  return 0;
 }
 
 int Gen::load_header() {
@@ -196,6 +222,27 @@ void Gen::snap_header() {
   sync_header_->write_position_ = committed_write_position_;
   sync_header_->write_serial_ = committed_write_serial_;
   sync_header_->phase_ = committed_phase_;
+  snap_total_ = committed_total_;
+}
+
+// Set the committed position, on starting a new pass over the data area dropping
+// the entries for the data which the previous pass has overwritten.
+void Gen::set_committed(uint64_t position, uint64_t serial, uint32_t phase) {
+  if (phase != committed_phase_) {
+    committed_write_position_ = data_size_;
+    for (int s = 0; s < sectors(); s++) clean_sector(s);
+  }
+  if (phase != committed_phase_ && header_->unverified_) header_->unverified_--;
+  committed_write_position_ = position;
+  committed_write_serial_ = serial;
+  committed_phase_ = phase;
+}
+
+// Nothing is outstanding: everything up to the position in the header is on disk.
+void Gen::init_committed() {
+  committed_write_position_ = header_->write_position_;
+  committed_write_serial_ = submitted_serial_ = synced_serial_ = header_->write_serial_;
+  committed_phase_ = header_->phase_;
 }
 
 void Gen::free_index() {
@@ -254,9 +301,11 @@ void Gen::init_index() {
 }
 
 int Gen::_init() {
-  init_header();
+  if (init_header()) return -1;
   init_index();
-  return save();
+  init_committed();
+  header_->clean_ = 1;
+  return checkpoint();
 }
 
 int Gen::init() {
@@ -266,132 +315,127 @@ int Gen::init() {
   return r;
 }
 
+static void hash_data(Data *d, uint8_t *hash) {
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, d, d->hash_ - (uint8_t *)d);
+  // from the chain to the end of the block
+  blake3_hasher_update(&hasher, d->chain_, (uint8_t *)d + size_to_length(d->size_) - (uint8_t *)d->chain_);
+  blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
+}
+
+static bool verify_data_hash(Data *d) {
+  uint8_t hash[BLAKE3_OUT_LEN];
+  hash_data(d, hash);
+  return !memcmp(hash, d->hash_, BLAKE3_OUT_LEN);
+}
+
+static void hash_log(LogHeader *h, uint8_t *hash) {
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, h + 1, h->length_ - sizeof(LogHeader));
+  blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
+}
+
+// The header on disk is a position for which all earlier data is in the index on disk.  The index
+// may also have later changes, replaying these is harmless.  The log has the index entries for the
+// data which follows, from the last log record on they are recovered from the data itself.
 int Gen::recovery() {
-  int r = 0;
-  r = recover_log() | r;
-  r = recover_data() | r;
-  return r;
+  init_committed();
+  if (recover_log() || recover_data()) return -1;
+  header_->write_position_ = committed_write_position_;
+  header_->write_serial_ = committed_write_serial_;
+  header_->phase_ = committed_phase_;
+  return 0;
 }
 
 int Gen::recover_log() {
   int ret = 0;
-  int l = (int)log_buffer_size_, keep = 0;
-  uint8_t *buf = (uint8_t *)new_aligned(l);
-  uint64_t wpos = 0;
-  while (1) {
-    if (pread(slice_->fd_, buf + keep, l - keep, log_offset_[log_phase()] + wpos + keep) < 0) {
+  uint64_t size = log_buffer_size_;
+  uint8_t *buf = (uint8_t *)new_aligned(size);
+  for (uint64_t pos = 0; pos < log_size_;) {
+    uint64_t bytes = std::min(size, log_size_ - pos);
+    if (pread(slice_->fd_, buf, bytes, log_offset_[log_phase()] + pos) != (ssize_t)bytes) {
+      hdb()->err("unable to read log for gen %d '%s'", igen_, slice_->pathname_);
       ret = -1;
-      goto Lreturn;
+      break;
     }
-    keep = 0;
     LogHeader *h = (LogHeader *)buf;
+    // All records in the log are relative to the header on disk.
     if (h->magic_ != LOG_MAGIC || h->initial_phase_ != header_->phase_ ||
-        h->last_write_position_ != header_->write_position_ || h->last_write_serial_ != header_->write_serial_)
+        h->last_write_position_ != header_->write_position_ || h->last_write_serial_ != header_->write_serial_ ||
+        h->length_ < sizeof(LogHeader) || h->length_ > log_size_ - pos)
       break;
-
-    // Verify hash
-    blake3_hasher hasher;
-    uint8_t hash[32];
-    blake3_hasher_init(&hasher);
-    blake3_hasher_update(&hasher, buf + sizeof(LogHeader), h->length_ - sizeof(LogHeader));
-    blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
-
-    if (memcmp(hash, h->hash_, 32) != 0) {
-      hdb()->warn("log corruption detected during recovery at offset %llu", wpos);
-      break;
+    if (h->length_ > bytes) {  // written with a larger buffer
+      size = ROUND_TO((uint64_t)h->length_, SAFE_BLOCK_SIZE);
+      delete_aligned(buf);
+      buf = (uint8_t *)new_aligned(size);
+      continue;
     }
-
-    // No footer to check
-    header_->write_serial_ = h->write_serial_;
-    header_->write_position_ = h->write_position_;
-    header_->phase_ = h->final_phase_;
-    committed_write_position_ = header_->write_position_;
-    committed_write_serial_ = header_->write_serial_;
-    committed_phase_ = header_->phase_;
-    log_position_ = wpos;
-    uint8_t *b = buf + sizeof(LogHeader);
-    while (1) {
-      if ((size_t)(h->length_ - (b - buf)) < sizeof(LogEntry)) {
-        keep = l - (b - buf);
-        if (keep >= l) goto Lreturn;
-        break;
-      }
+    uint8_t hash[BLAKE3_OUT_LEN];
+    hash_log(h, hash);
+    if (memcmp(hash, h->hash_, BLAKE3_OUT_LEN)) break;  // the write was interrupted
+    set_committed(h->write_position_, h->write_serial_, h->final_phase_);
+    for (uint8_t *b = buf + sizeof(LogHeader), *end = buf + h->length_; b + sizeof(LogEntry) <= end;) {
       LogEntry *e = (LogEntry *)b;
-      // printf("recovering log entry %s %d keys\n", e->index()->next_ ? "remove" : "add", e->nkeys_);
+      if (e->nkeys_ > (uint64_t)(end - b) / sizeof(uint64_t) || b + e->size() > end) break;
       commit_log_entry(e);
       b += e->size();
     }
-    if (keep) memmove(buf, buf + l - keep, keep);
-    wpos += l - keep;
+    pos += ROUND_TO((uint64_t)h->length_, ATOMIC_WRITE_SIZE);
   }
-Lreturn:
-  // printf("recovered log absolute write position = %lld, wserial = %lld, phase = %d\n", header_->write_position_ +
-  // data_offset_, header_->write_serial_, header_->phase_);
   delete_aligned(buf);
   return ret;
 }
 
 int Gen::recover_data() {
   int ret = 0;
-  uint64_t wserial = header_->write_serial_;
-  int l = hdb()->write_buffer_size_, keep = 0;
-  uint8_t *buf = (uint8_t *)new_aligned(l);
-  uint64_t wpos = header_->write_position_;
+  uint64_t size = std::min(2 * hdb()->write_buffer_size_, data_size_);
+  uint8_t *buf = (uint8_t *)new_aligned(size);
+  uint64_t start = 0, bytes = 0;  // the part of the data area in buf
   while (1) {
-  Lwrap:;
-    int bytes = l - keep;
-    if (wpos + bytes > data_size_) {
-      bytes = data_size_ - wpos;
-      if (!bytes) {
-        header_->write_position_ = wpos = 0;
-        header_->phase_ = !header_->phase_;
-        committed_write_position_ = header_->write_position_;
-        committed_write_serial_ = header_->write_serial_;
-        committed_phase_ = header_->phase_;
-        goto Lwrap;
-      }
+    uint64_t pos = committed_write_position_;
+    if (pos >= data_size_) {
+      set_committed(0, committed_write_serial_, !committed_phase_);
+      continue;
     }
-    if (pread(slice_->fd_, buf + keep, bytes, data_offset_ + wpos + keep) < 0) {
-      ret = -1;
-      goto Lreturn;
-    }
-    keep = 0;
-    uint8_t *b = buf;
+    // Get at least the header, and then the rest of the record.
+    uint64_t need = ATOMIC_WRITE_SIZE;
+    Data *d;
     while (1) {
-      keep = l - (b - buf);
-      if ((size_t)keep < sizeof(Data)) {
-        if (keep >= l) goto Lreturn;
-        break;
+      if (pos < start || pos + need > start + bytes) {
+        if (need > size) {
+          size = ROUND_TO(need, SAFE_BLOCK_SIZE);
+          delete_aligned(buf);
+          buf = (uint8_t *)new_aligned(size);
+        }
+        start = pos;
+        bytes = std::min(size, data_size_ - pos);
+        if (pread(slice_->fd_, buf, bytes, data_offset_ + start) != (ssize_t)bytes) {
+          hdb()->err("unable to read data for gen %d '%s'", igen_, slice_->pathname_);
+          ret = -1;
+          goto Lreturn;
+        }
       }
-      Data *d = (Data *)b;
-      int len = size_to_length(d->size_);
-      if (keep < (int)(len)) {
-        if (keep >= l) goto Lreturn;
-        break;
-      }
-      if (check_data(d, wpos + (b - buf), len, d->offset_, 1)) goto Lreturn;
-      if (d->write_serial_ != wserial) {
-        if (!(d->padding_ && d->write_serial_ == wserial - 1)) goto Lreturn;
-      }
-      if (!d->padding_) {
-        // printf("recovering data %s %d keys at %lld\n",  d->remove_ ? "remove" : "add", d->nkeys_, data_offset + wpos
-        // + (b - buf));
-        commit_data(d, 1);
-        wserial++;
-      }
-      b += len;
-      header_->write_position_ = wpos + (b - buf);
-      header_->write_serial_ = wserial;
-      committed_write_position_ = header_->write_position_;
-      committed_write_serial_ = header_->write_serial_;
-      committed_phase_ = header_->phase_;
+      d = (Data *)(buf + (pos - start));
+      if (need > ATOMIC_WRITE_SIZE) break;
+      need = size_to_length(d->size_);
+      if (d->magic_ != DATA_MAGIC || !need || need > data_size_ - pos) goto Lreturn;
+      if (d->padding_ || need == ATOMIC_WRITE_SIZE) break;
     }
-    if (keep) memmove(buf, buf + l - keep, keep);
-    wpos += l - keep;
+    uint64_t len = size_to_length(d->size_);
+    if (check_data(d, pos, len, pos / ATOMIC_WRITE_SIZE, 1)) goto Lreturn;
+    if (d->padding_) {  // has the serial of the last record
+      if (d->write_serial_ != committed_write_serial_ - 1) goto Lreturn;
+      set_committed(pos + len, committed_write_serial_, committed_phase_);
+      continue;
+    }
+    if (d->write_serial_ != committed_write_serial_ || d->phase_ != committed_phase_) goto Lreturn;
+    if (!verify_data_hash(d)) goto Lreturn;  // the write was interrupted
+    set_committed(pos + len, committed_write_serial_ + 1, committed_phase_);
+    commit_data(d, 1);
   }
 Lreturn:
-  // printf("recovered data absolute write position = %lld, wserial = %lld, phase = %d\n", header_->write_position_ +
-  // data_offset_, header_->write_serial_, header_->phase_);
   delete_aligned(buf);
   return ret;
 }
@@ -399,23 +443,33 @@ Lreturn:
 int Gen::load_index() {
   alloc_index();
   memset(index_dirty_marks_, 0, index_parts_);
-  if ((uint64_t)pread(slice_->fd_, raw_index_, index_size_, index_offset_) != index_size_) return -1;
-  if (recovery() < 0) return -1;
-  return 0;
+  if ((uint64_t)pread(slice_->fd_, raw_index_, index_size_, index_offset_) != index_size_) {
+    hdb()->err("unable to read index for gen %d '%s'", igen_, slice_->pathname_);
+    return -1;
+  }
+  return recovery();
 }
 
 int Gen::open() {
   mutex_.lock();
-  compute_sizes();
-  int lh = load_header();
-  if (lh < 0 || header_->magic_ != HDB_MAGIC || header_->major_version_ != HDB_MAJOR_VERSION) {
-    if (slice_->hdb_->reinit_on_open_error_ || header_->magic_ == 0 || lh < 0) {
-      _init();
-    } else
+  io_error_ = false;
+  if (compute_sizes(0, hdb()->init_data_per_index_)) goto Lerror;
+  // Never initialize on a read error: that would destroy a valid database.
+  if (load_header() < 0) {
+    hdb()->err("unable to read header for gen %d '%s'", igen_, slice_->pathname_);
+    goto Lerror;
+  }
+  if (header_->magic_ != HDB_MAGIC || header_->major_version_ != HDB_MAJOR_VERSION) {
+    if (slice_->hdb_->reinit_on_open_error_ || header_->magic_ == 0) {
+      if (_init()) goto Lerror;
+    } else {
+      hdb()->err("bad magic or unsupported version %u for gen %d '%s'", header_->major_version_, igen_,
+                 slice_->pathname_);
       goto Lerror;
+    }
   } else {  // normal load path
-    compute_sizes(header_->size_, header_->data_per_index_);
-    load_index();
+    if (compute_sizes(header_->size_, header_->data_per_index_)) goto Lerror;
+    if (load_index()) goto Lerror;
   }
   for (int i = 0; i < LOG_BUFFERS; i++) {
     lbuf_[i].offset_ = std::numeric_limits<unsigned long long>::max();
@@ -436,11 +490,16 @@ int Gen::open() {
   cur_write_ = 0;
   wbuf_[cur_write_].offset_ = data_offset_ + header_->write_position_;
   wbuf_[cur_write_].phase_ = header_->phase_;
-  committed_write_position_ = header_->write_position_;
-  committed_write_serial_ = header_->write_serial_;
-  committed_phase_ = header_->phase_;
+  total_ = committed_total_ = 0;
+  // Writes which were lost in a crash may have been followed by others which were not.  Skip serials so
+  // that a later recovery can not continue from new data into these.
+  header_->write_serial_ += RECOVERY_SERIAL_SKIP;
+  if (!header_->clean_) header_->unverified_ = 2;
+  if (!hdb()->read_only_) header_->clean_ = 0;
+  init_committed();
   for (int s = 0; s < sectors(); s++) clean_sector(s);
-  snap_header();
+  if (checkpoint()) goto Lerror;
+  opened_ = true;
   mutex_.unlock();
   return 0;
 Lerror:
@@ -454,22 +513,51 @@ static inline void wait_for_write_to_complete(WriteBuffer *b) {
   lk.release();  // release ownership so mutex remains locked for caller
 }
 
-static inline int cmp_wpos(uint64_t wpos1, int phase1, uint64_t wpos2, int phase2) {
-  if (phase1 == phase2) return wpos1 < wpos2 ? -1 : ((wpos1 == wpos2) ? 0 : 1);
-  return wpos1 > wpos2 ? -1 : ((wpos1 == wpos2) ? 0 : 1);
-}
-
-static inline void wait_for_write_commit(Gen *g, uint64_t wpos, int phase) {
-  while (cmp_wpos(wpos, phase, g->committed_write_position_, g->committed_phase_) < 0) {
-    WriteBuffer &w = g->wbuf_[g->cur_write_];
-    if (cmp_wpos(wpos, phase, w.offset_ - g->data_offset_ + (w.cur_ - w.start_), w.phase_) < 0) g->write_buffer();
-    std::unique_lock<std::mutex> lock(g->mutex_, std::adopt_lock);
-    g->write_condition_.wait(lock);
-    lock.release();
+// Wait till everything before the serial has been written, though it might not be durable.
+void Gen::commit_upto(uint64_t serial) {
+  while (committed_write_serial_ < serial) {
+    WriteBuffer &w = wbuf_[cur_write_];
+    if (submitted_serial_ < serial && !w.writing_)
+      write_buffer();
+    else
+      wait();
   }
 }
 
+// Make everything before the serial durable.  If the disk is busy first wait up to wait_msec for
+// it, so that concurrent writers can share a write and a sync.
+int Gen::sync_upto(uint64_t serial, int wait_msec) {
+  if (wait_msec) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_msec);
+    std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
+    write_condition_.wait_until(lock, deadline, [&] {
+      bool busy = fsyncing_;
+      for (auto &b : wbuf_) busy = busy || b.writing_;
+      return !busy || submitted_serial_ >= serial || io_error_;
+    });
+    lock.release();
+  }
+  commit_upto(serial);
+  while (synced_serial_ < serial && !io_error_) {
+    if (fsyncing_) {
+      wait();
+      continue;
+    }
+    fsyncing_ = 1;
+    uint64_t s = committed_write_serial_;
+    mutex_.unlock();
+    int r = datasync();
+    mutex_.lock();
+    fsyncing_ = 0;
+    if (!r && synced_serial_ < s) synced_serial_ = s;
+    write_condition_.notify_all();
+  }
+  return io_error_ ? -1 : 0;
+}
+
 WriteBuffer *Gen::get_buffer(int nkeys, uint64_t l) {
+  if (l > hdb()->write_buffer_size_) return 0;
+  if (sizeof(LogHeader) + log_entry_size(nkeys) >= log_buffer_size_) return 0;  // too many keys
 Lagain:
   reserve_log_space(nkeys);
   WriteBuffer *b = &wbuf_[cur_write_];
@@ -477,7 +565,6 @@ Lagain:
     wait_for_write_to_complete(b);
     goto Lagain;
   }
-  if (l > hdb()->write_buffer_size_) return 0;
   int force_wrap = b->offset_ + (b->cur_ - b->start_) + l > data_offset_ + data_size_;
   if (b->cur_ + l > b->end_ || force_wrap) {
     write_buffer(force_wrap);
@@ -493,53 +580,92 @@ void Gen::write_index_part(int p) {
   int l = INDEX_BYTES_PER_PART;
   if (p >= index_parts_ - 1) l = index_size_ - o;
   memcpy(sync_buffer_, b, l);
+  unmark_part(p);   // before releasing the lock, so that changes made during the write are kept
   mutex_.unlock();  // release lock around write
-  if (pwrite(slice_->fd_, sync_buffer_, l, index_offset_ + o) != (ssize_t)l)
-    hdb()->err("unable to save index part %d for gen %d '%s'", p, igen_, slice_->pathname_);
+  bool ok = pwrite(slice_->fd_, sync_buffer_, l, index_offset_ + o) == (ssize_t)l;
   mutex_.lock();
+  if (!ok) {
+    hdb()->err("unable to save index part %d for gen %d '%s'", p, igen_, slice_->pathname_);
+    index_dirty_marks_[p] = 1;
+    io_error_ = true;
+  }
   // printf("write index part %d at %lld length %d\n", p, index_offset + o, l);
 }
 
-void Gen::write_upto_index_part(int p, int stop_on_marked) {
-  while (syncing_) {  // prevent function from being reentered
-    std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
-    write_condition_.wait(lock);
-    lock.release();
-  }
+// Only one thread at a time writes the index.
+void Gen::begin_index_sync() {
+  while (syncing_) wait();
   syncing_ = 1;
-  int broadcast = 0;
-  if (p > index_parts_) p = index_parts_;
-  for (; sync_part_ < p;) {
-    if (is_marked_part(sync_part_)) {
-      write_index_part(sync_part_);
-      unmark_part(sync_part_);
-      sync_part_++;
-      broadcast = 1;
-      if (stop_on_marked) break;
-    } else
-      sync_part_++;
-  }
-  syncing_ = 0;
-  if (broadcast) write_condition_.notify_all();
 }
 
-void Gen::write_index() {
-  if (pwrite(slice_->fd_, raw_index_, index_size_, index_offset_) != (ssize_t)index_size_)
-    hdb()->err("unable to save index for gen %d '%s'", igen_, slice_->pathname_);
+void Gen::end_index_sync() {
+  syncing_ = 0;
+  write_condition_.notify_all();
 }
+
+// Continue writing the index up to a part.  When all parts have been written the header is
+// advanced to the position as of when the first one was.
+void Gen::sync_index(int p, int stop_on_marked) {
+  begin_index_sync();
+  if (p > index_parts_) p = index_parts_;
+  while (sync_part_ < p) {
+    int marked = is_marked_part(sync_part_);
+    if (marked) write_index_part(sync_part_);
+    sync_part_++;
+    if (marked && stop_on_marked) break;
+  }
+  if (sync_part_ >= index_parts_) complete_index_sync();
+  end_index_sync();
+}
+
+// Write the entire index and advance the header to the current position.  There must be no writes in progress.
+int Gen::checkpoint() {
+  begin_index_sync();
+  while (log_writing_) wait();
+  for (int p = 0; p < index_parts_; p++)
+    if (is_marked_part(p)) write_index_part(p);
+  if (!io_error_) {
+    mutex_.unlock();
+    // the index and data must be durable before the header, and the header before anything is overwritten
+    if (!datasync()) write_header(header_);
+    if (!io_error_) datasync();
+    mutex_.lock();
+  }
+  if (!io_error_) {
+    sync_part_ = 0;
+    log_position_ = 0;
+    snap_header();
+    disk_total_ = snap_total_;
+  }
+  end_index_sync();
+  return io_error_ ? -1 : 0;
+}
+
 
 void Gen::write_header(Header *aheader) {
-  if (pwrite(slice_->fd_, aheader, SAFE_BLOCK_SIZE, header_offset_) != (ssize_t)SAFE_BLOCK_SIZE)
+  if (pwrite(slice_->fd_, aheader, SAFE_BLOCK_SIZE, header_offset_) != (ssize_t)SAFE_BLOCK_SIZE) {
     hdb()->err("unable to save header for gen %d '%s'", igen_, slice_->pathname_);
+    io_error_ = true;
+  }
 }
 
 int Gen::save() {
-  WriteBuffer &w = wbuf_[cur_write_];
-  if (w.start_ != w.cur_) write_buffer();
+  // On an error leave the header, so that what was written is recovered from there.
+  if (io_error_ || sync_upto(header_->write_serial_)) {
+    for (int i = 0; i < WRITE_BUFFERS; i++) wait_for_write_to_complete(&wbuf_[i]);
+    while (log_writing_) wait();
+    return -1;
+  }
   for (int i = 0; i < WRITE_BUFFERS; i++) wait_for_write_to_complete(&wbuf_[i]);
-  write_upto_index_part(index_parts_);
-  write_header(header_);
-  return 0;
+  header_->clean_ = 1;
+  return checkpoint();
+}
+
+// Is the data being overwritten?  Unlike verify_offset() includes writes which have not completed.
+static bool is_overwritten(Gen *g, Index *i) {
+  uint64_t o = ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
+  if (g->header_->phase_ == i->phase_) return o + size_to_length(i->size_) > g->header_->write_position_;
+  return o < g->header_->write_position_;
 }
 
 static int verify_offset(Gen *g, Index *i) {
@@ -560,7 +686,7 @@ static int verify_element(Gen *g, int e) {
   if (!i->size_) return 0;  // empty
   if (verify_offset(g, i)) return -1;
   Data *d = g->read_data(i);
-  if (!d) return -1;
+  if (!d || d == BAD_DATA) return -1;
   printf("key %llu size %d off %d\n", (unsigned long long)d->chain_[0].key_, d->size_, i->offset_);
   delete_aligned(d);
   return 0;
@@ -582,71 +708,71 @@ void Gen::free() {
   free_index();
   free_bufs();
   lookaside_.clear();
+  pending_inserts_.clear();
 }
 
 int Gen::close() {
   std::lock_guard<std::mutex> lock(mutex_);
-  int res = save();
+  int res = opened_ ? save() : 0;  // nothing valid to save if open() failed
+  opened_ = false;
   free();
   return res;
 }
 
 void Gen::complete_index_sync() {
   sync_part_ = 0;
-  if (log_position_) {
-    // printf("complete_index_sync\n");
-    header_->index_serial_++;
-    log_position_ = 0;
-    write_header(sync_header_);
-    snap_header();
-  }
+  if (io_error_) return;
+  if (disk_total_ == committed_total_ && !log_position_ && !log_writing_) return;  // no changes
+  mutex_.unlock();
+  // the index and data must be durable before the header, and the header before anything is overwritten
+  if (!datasync()) write_header(sync_header_);
+  if (!io_error_) datasync();
+  mutex_.lock();
+  while (log_writing_) wait();
+  if (io_error_) return;
+  // The header on disk uses the current log, switch to the other for the next cycle.
+  disk_total_ = snap_total_;
+  header_->index_serial_++;
+  log_position_ = 0;
+  snap_header();
 }
 
 void Gen::periodic_sync() {
   std::lock_guard<std::mutex> lock(mutex_);
-  WriteBuffer &w = wbuf_[cur_write_];
-  if (w.start_ != w.cur_ && !w.writing_) write_buffer();
-  write_upto_index_part(sync_part_ + 1, 1);  // write one more
-  if (sync_part_ >= index_parts_) complete_index_sync();
+  if (io_error_ || !opened_) return;
+  sync_upto(header_->write_serial_);
+  sync_index(sync_part_ + 1, 1);  // write one more
 }
 
-static void write_padding(WriteBuffer *b) {
-  uint64_t left = b->gen_->data_size_ - b->pad_position_;
-  Data *dlast = (Data *)b->last_;
-  Data *d = (Data *)new_aligned(left);
-  memset((void *)d, 0, left);
+// Fill from the end of the buffer's data to the end of the data area with padding records.
+static int write_padding(WriteBuffer *b) {
+  Gen *g = b->gen_;
+  int res = 0;
+  Data *d = (Data *)new_aligned(g->data_size_ - b->pad_position_);
+  memset((void *)d, 0, g->data_size_ - b->pad_position_);
   d->magic_ = DATA_MAGIC;
-  d->write_serial_ = dlast->write_serial_;
-  d->slice_ = b->gen_->slice_->islice_;
-  d->gen_ = b->gen_->igen_;
-  d->reserved1_ = 0;
-  ((&d->offset_)[1]) = 0;  // clear flags
+  d->write_serial_ = b->committed_write_serial_ - 1;  // that of the last record
+  d->slice_ = g->slice_->islice_;
+  d->gen_ = g->igen_;
   d->padding_ = 1;
-  d->nkeys_ = 0;
-  uint32_t s = length_to_size(left);
-  uint32_t o = b->pad_position_ / ATOMIC_WRITE_SIZE;
-  // multiple size pads to hit the end exactly
-  for (uint32_t i = 0; i <= (s >> 8); i++) {
-    if (!left) break;
-    uint64_t still_left = 0;
-    if (size_to_length(s) != left) {
-      uint32_t new_s = ((s >> 8) << 8) + ((s & 255) - 1);
-      still_left = left;
-      left = size_to_length(new_s);
-      assert(left < still_left);
-      still_left -= left;
+  // not all lengths can be represented by a single record
+  for (uint64_t pos = b->pad_position_; pos < g->data_size_;) {
+    uint64_t left = g->data_size_ - pos;
+    uint32_t size = length_to_size(left);
+    if (size_to_length(size) > left) size--;
+    uint64_t len = size_to_length(size);
+    d->offset_ = pos / ATOMIC_WRITE_SIZE;
+    d->length_ = len - sizeof(Data) - sizeof(DataFooter);
+    d->size_ = size;
+    if (g->pwrite(g->slice_->fd_, d, len, g->data_offset_ + pos) != (ssize_t)len) {
+      res = -1;
+      g->hdb()->err("write error, errno %d slice %d generation %d offset %lld length %d", errno, g->slice_->islice_,
+                    g->igen_, (long long)(g->data_offset_ + pos), (int)len);
     }
-    d->offset_ = o;
-    d->length_ = left - sizeof(Data) - sizeof(DataFooter);
-    d->size_ = length_to_size(left);
-    if (b->gen_->pwrite(b->gen_->slice_->fd_, b->start_, left, b->pad_position_ + b->gen_->data_offset_) < 0)
-      b->gen_->hdb()->err("write error, errno %d slice %d generation %d offset %lld length %d", errno,
-                          b->gen_->slice_->islice_, b->gen_->igen_, b->pad_position_ + b->gen_->data_offset_, left);
-    o += left;
-    left = still_left;
-    s = length_to_size(left);
+    pos += len;
   }
   delete_aligned(d);
+  return res;
 }
 
 static void *do_write_buffer(WriteBuffer *b) {
@@ -656,23 +782,28 @@ static void *do_write_buffer(WriteBuffer *b) {
 #endif
   // producer-consumer, no races
   ssize_t r = b->gen_->pwrite(g->slice_->fd_, b->start_, b->cur_ - b->start_, b->offset_);
-  int padding = b->pad_position_;
+  int write_errno = errno;
+  bool ok = r == b->cur_ - b->start_;
 #ifdef HELGRIND
   pthread_mutex_unlock(&g->mutex_);  // for halgrind
 #endif
-  if (padding) write_padding(b);
+  if (b->pad_position_ && write_padding(b)) g->io_error_ = true;
   g->mutex_.lock();
-  if (r < 0)
-    g->hdb()->err("write error, errno %d slice %d generation %d offset %lld length %d", errno, g->slice_->islice_,
-                  g->igen_, b->offset_, b->cur_ - b->start_);
+  if (!ok) {
+    g->io_error_ = true;
+    g->hdb()->err("write error, errno %d slice %d generation %d offset %lld length %d", write_errno,
+                  g->slice_->islice_, g->igen_, b->offset_, (int)(b->cur_ - b->start_));
+  }
   b->result_ = r;
   // printf("write buffer absolute write position = %lld, wserial = %lld, phase = %d, offset = %d\n",
   // b->committed_write_position_ + g->data_offset_, b->committed_write_serial_, b->phase_, (int)((b->offset_ -
   // b->gen_->data_offset_)/512));
-  g->committed_write_position_ = b->committed_write_position_;
-  g->committed_write_serial_ = b->committed_write_serial_;
-  g->committed_phase_ = b->committed_phase_;
-  g->commit_buffer(b->start_, b->cur_);
+  g->set_committed(b->committed_write_position_, b->committed_write_serial_, b->committed_phase_);
+  g->committed_total_ = b->end_total_;
+  if (ok)
+    g->commit_buffer(b->start_, b->cur_);
+  else
+    g->discard_buffer(b->start_, b->cur_);
   b->cur_ = b->start_;
   b->offset_ = b->next_offset_;
   b->phase_ = b->next_phase_;
@@ -688,23 +819,25 @@ void Gen::write_buffer(int force_wrap) {
   assert(!w.writing_);
   w.writing_ = 1;
   w.pad_position_ = 0;
+  w.sequence_ = ++write_sequence_;
+  total_ += w.cur_ - w.start_;
 
   uint64_t new_write_position = header_->write_position_ + (w.cur_ - w.start_);
   assert(new_write_position <= data_size_);
   if (new_write_position > data_size_ || force_wrap) {
-    if (header_->write_position_ < data_size_) w.pad_position_ = header_->write_position_;
+    if (new_write_position < data_size_) {
+      w.pad_position_ = new_write_position;
+      total_ += data_size_ - new_write_position;
+    }
     header_->phase_ = (header_->phase_ + 1) & 1;
     header_->write_position_ = 0;
-    for (int s = 0; s < sectors(); s++) clean_sector(s);
   } else
     header_->write_position_ = new_write_position;
-  uint64_t done = MODULAR_DIFFERENCE(header_->write_position_, sync_header_->write_position_, data_size_);
-  int parts_done = done / (data_size_ / index_parts_);
-  // printf("done %lld part_size %lld parts_done %d sync_part %d\n", done, data_size / index_parts, parts_done,
-  // sync_part);
+  w.end_total_ = total_;
   w.committed_write_position_ = header_->write_position_;
   w.committed_write_serial_ = header_->write_serial_;
   w.committed_phase_ = header_->phase_;
+  submitted_serial_ = header_->write_serial_;
   int prev_write = (cur_write_ + (WRITE_BUFFERS - 1)) % WRITE_BUFFERS;
   cur_write_ = (cur_write_ + 1) % WRITE_BUFFERS;
   WriteBuffer &p = wbuf_[prev_write], &n = wbuf_[cur_write_];
@@ -715,37 +848,32 @@ void Gen::write_buffer(int force_wrap) {
     n.offset_ = data_offset_ + header_->write_position_;
     n.phase_ = header_->phase_;
   }
-  while (p.writing_ && cmp_wpos(w.offset_, w.phase_, p.offset_, p.phase_) >= 0) {
-    std::unique_lock<std::mutex> lock(p.gen_->mutex_, std::adopt_lock);
-    p.gen_->write_condition_.wait(lock);
-    lock.release();
-  }
-  if (parts_done > sync_part_) write_upto_index_part(parts_done);
-  slice_->hdb_->thread_pool_->add_job((void *(*)(void *))do_write_buffer, (void *)&w);
+  while (p.writing_ && p.sequence_ < w.sequence_) wait();  // written and committed in order
+  // Recovery starts from the header on disk, so the data from there on must not be overwritten.  That header is up
+  // to two cycles behind, so complete several cycles in each pass over the data area.
+  int parts = (w.end_total_ - snap_total_) * INDEX_SYNCS_PER_PASS * index_parts_ / data_size_;
+  if (parts > sync_part_) sync_index(parts);
+  while (w.end_total_ - disk_total_ > data_size_ && !io_error_) sync_index(index_parts_);
+  hdb()->io_pool_->add_job((void *(*)(void *))do_write_buffer, (void *)&w);
   return;
 }
 
 static void add_log_header(WriteBuffer *b) {
   LogHeader *h = (LogHeader *)b->start_;
-  // No footer
   assert(b->cur_ <= b->end_);
   uint32_t l = b->cur_ - b->start_;
-  memset(h, 0, sizeof(LogHeader));
+  memset((void *)h, 0, sizeof(LogHeader));
   h->magic_ = LOG_MAGIC;
   Gen *g = b->gen_;
-  h->write_position_ = g->committed_write_position_;
-  h->write_serial_ = g->committed_write_serial_;
+  // The position of the last entry.  Later data may have been committed, but its entries are not in this record.
+  h->write_position_ = b->committed_write_position_;
+  h->write_serial_ = b->committed_write_serial_;
+  h->final_phase_ = b->committed_phase_;
   h->initial_phase_ = g->sync_header_->phase_;
   h->last_write_position_ = g->sync_header_->write_position_;
   h->last_write_serial_ = g->sync_header_->write_serial_;
-  h->final_phase_ = g->header_->phase_;
   h->length_ = l;
-
-  // Calculate Hash
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-  blake3_hasher_update(&hasher, b->start_ + sizeof(LogHeader), l - sizeof(LogHeader));
-  blake3_hasher_finalize(&hasher, h->hash_, BLAKE3_OUT_LEN);
+  hash_log(h, h->hash_);
 
   // padding
   uint32_t s = ROUND_TO(l, ATOMIC_WRITE_SIZE);
@@ -755,39 +883,39 @@ static void add_log_header(WriteBuffer *b) {
 
 static void *do_write_log_buffer(WriteBuffer *b) {
   Gen *g = b->gen_;
-#ifdef HELGRIND
-  pthread_mutex_lock(&g->mutex_);  // for halgrind
-#endif
+  // log_writing_ prevents changes to the log position and sync header
+  g->datasync();             // recovery trusts the data up to the position in the log
+  bool skip = g->io_error_;  // the log space may not have been reclaimed
+  add_log_header(b);
+  ssize_t len = b->cur_ - b->start_;
   b->offset_ = g->log_offset_[g->log_phase()] + g->log_position_;
-  b->result_ = b->gen_->pwrite(g->slice_->fd_, b->start_, b->cur_ - b->start_, b->offset_);
-  if (b->result_ < 0)
+  b->result_ = skip ? 0 : g->pwrite(g->slice_->fd_, b->start_, len, b->offset_);
+  if (!skip && b->result_ != len) {
+    g->io_error_ = true;
     g->hdb()->err("write error, errno %d slice %d generation %d offset %lld length %d", errno, g->slice_->islice_,
-                  g->igen_, b->offset_, b->cur_ - b->start_);
-  // printf("wrote log %lld %d \n", b->offset_, (int)(b->cur_ - b->start_));
-#ifndef HELGRIND
+                  g->igen_, b->offset_, (int)len);
+  }
   g->mutex_.lock();
-#endif
-  g->log_position_ += b->cur_ - b->start_;
+  if (!skip) g->log_position_ += len;
   b->writing_ = 0;
   b->cur_ = b->start_ + sizeof(LogHeader);
+  g->log_writing_ = 0;
   g->write_condition_.notify_all();
   g->mutex_.unlock();
   return 0;
 }
 
+// The data for all of the entries must have been committed.
 void Gen::write_log_buffer() {
   WriteBuffer &b = lbuf_[cur_log_];
-  assert(b.start_ != b.cur_ && !b.writing_);
+  assert(!b.writing_ && b.committed_write_serial_ <= committed_write_serial_);
   b.writing_ = 1;
-  if (log_position_ + (b.cur_ - b.start_) > log_size_) {
-    write_upto_index_part(index_parts_);
-    complete_index_sync();
-  }
-  add_log_header(&b);
-  uint32_t prev_log_write = (cur_log_ + (LOG_BUFFERS - 1)) % LOG_BUFFERS;
-  wait_for_write_to_complete(&lbuf_[prev_log_write]);  // log writes initiated in order
-  slice_->hdb_->thread_pool_->add_job((void *(*)(void *))do_write_log_buffer, (void *)&b);
+  while (log_writing_) wait();  // in order
+  uint64_t len = ROUND_TO((uint64_t)(b.cur_ - b.start_), ATOMIC_WRITE_SIZE);
+  while (log_position_ + len > log_size_ && !io_error_) sync_index(index_parts_);
+  log_writing_ = 1;
   cur_log_ = (cur_log_ + 1) % LOG_BUFFERS;
+  hdb()->io_pool_->add_job((void *(*)(void *))do_write_log_buffer, (void *)&b);
 }
 
 int Gen::delete_bucket_element(int e, int b) {
@@ -870,7 +998,7 @@ void Gen::clean_index_part(int p) {
   int s = element_to_sector((INDEX_BYTES_PER_PART * p) / sizeof(Index));
   int ss = element_to_sector((INDEX_BYTES_PER_PART * (p + 1)) / sizeof(Index));
   if (ss > sectors()) ss = sectors();
-  for (int i = s; i < ss; i++) clean_sector(s);
+  for (int i = s; i < ss; i++) clean_sector(i);
 }
 
 int Gen::check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recovery) {
@@ -908,9 +1036,10 @@ int Gen::check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recove
 void Gen::commit_data(Data *d, int recovery) {
   for (uint32_t i = 0; i < d->nkeys_; i++) {
     if (d->remove_) {
-      Index *index = (Index *)DATA_TO_PTR(d);
-      if (recovery || delete_lookaside(d->chain_[i].key_, index))
-        delete_key(d->chain_[i].key_, index->phase_, index->size_, index->offset_);
+      Index index;
+      memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));  // may be unaligned
+      if (recovery || delete_lookaside(d->chain_[i].key_, &index))
+        delete_key(d->chain_[i].key_, index.phase_, index.size_, index.offset_);
     } else {
       Index index(d->offset_, KEY2TAG(d->chain_[i].key_), d->size_, 0, d->phase_);
       if (recovery || delete_lookaside(d->chain_[i].key_, &index)) {
@@ -949,6 +1078,17 @@ void Gen::commit_buffer(uint8_t *start, uint8_t *end) {
   }
 }
 
+// The buffer could not be written: forget its uncommitted index entries.
+void Gen::discard_buffer(uint8_t *start, uint8_t *end) {
+  for (uint8_t *b = start; b < end;) {
+    Data *d = (Data *)b;
+    Index index(d->offset_, 0, d->size_, 0, d->phase_);
+    if (d->remove_) memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));
+    for (uint32_t i = 0; i < d->nkeys_; i++) delete_lookaside(d->chain_[i].key_, &index);
+    b += size_to_length(d->size_);
+  }
+}
+
 int Gen::find_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) {
   int b = ((uint32_t)key) % buckets_;
   uint16_t tag = KEY2TAG(key);
@@ -963,7 +1103,7 @@ int Gen::find_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) 
   return -1;
 }
 
-void Gen::insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) {
+int Gen::insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) {
   debug_log_it(key, 0, DEBUG_LOG_INS_KEY);
   int b = ((uint32_t)key) % buckets_;
   int s = bucket_to_sector(b);
@@ -975,14 +1115,14 @@ void Gen::insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offse
       Index *i = index(e);
       if (!i->size_) {
         set_element(i, key, phase, size, offset);
-        return;
+        return 0;
       }
     }
     if (!freelist_present(s)) {
       if (retry) {
-        // yes this can leave cruft around, but it should be rare and reads are verified
+        // only possible in recovery: write() checks for space first
         hdb()->err("freelist empty, slice %d generation %d sector %d", slice_->islice_, igen_, s);
-        return;
+        return -1;
       } else {
         clean_sector(s);
         retry = 1;
@@ -1008,7 +1148,7 @@ void Gen::insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offse
   overflow_head(b) = f;
   set_element(i, key, phase, size, offset);
   i->next_ = nn;
-  return;
+  return 0;
 }
 
 void Gen::delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) {
@@ -1073,25 +1213,24 @@ Ldeleted:
 }
 
 void Gen::reserve_log_space(int nkeys) {
-  int l = sizeof(LogEntry) + sizeof(Index) + sizeof(uint64_t) * nkeys;
+  int l = log_entry_size(nkeys);
 Lagain:
-  uint64_t wpos = header_->write_position_;
-  int phase = header_->phase_;
   WriteBuffer *b = &lbuf_[cur_log_];
   if (b->writing_) {
     wait_for_write_to_complete(b);
     goto Lagain;
   }
-  assert(l <= log_buffer_size_);
-  if (b->cur_ != b->start_ && b->cur_ + l >= b->end_) {
-    wait_for_write_commit(this, wpos, phase);
-    write_log_buffer();
+  if (b->cur_ + l >= b->end_) {
+    if (committed_write_serial_ < b->committed_write_serial_)
+      commit_upto(b->committed_write_serial_);  // may release the lock
+    else
+      write_log_buffer();
     goto Lagain;
   }
 }
 
 void Gen::insert_log(uint64_t *key, int nkeys, Index *i) {
-  int l = sizeof(LogEntry) + sizeof(Index) + sizeof(*key) * nkeys;
+  int l = log_entry_size(nkeys);
   WriteBuffer *b = &lbuf_[cur_log_];
   assert(b->cur_ + l < b->end_);
   LogEntry *le = (LogEntry *)b->cur_;
@@ -1104,33 +1243,77 @@ void Gen::insert_log(uint64_t *key, int nkeys, Index *i) {
   memcpy(&e[x], key, nkeys * sizeof(*key));
   assert(l == ((uint8_t *)&e[x + nkeys]) - b->cur_);
   b->cur_ += l;
+  WriteBuffer *w = &wbuf_[cur_write_];  // the end of the data for this entry
+  b->committed_write_position_ = w->offset_ - data_offset_ + (w->cur_ - w->start_);
+  b->committed_write_serial_ = header_->write_serial_;
+  b->committed_phase_ = w->phase_;
+}
+
+// Can the sector hold all of its pending inserts?  Mirrors insert_key(): free
+// elements in the bucket are used first, then the overflow elements shared by the sector.
+int Gen::sector_has_space(int s) {
+  int needed = 0;
+  for (int b = sector_to_bucket(s); b < sector_to_bucket(s) + BUCKETS_PER_SECTOR; b++) {
+    auto it = pending_inserts_.find(b);
+    if (it == pending_inserts_.end()) continue;
+    int n = it->second;
+    foreach_contiguous_element(this, e, b, tmp) if (!index(e)->size_) n--;
+    if (n > 0) needed += n;
+  }
+  if (!needed) return 1;
+  if (!freelist_present(s)) return 0;
+  for (int i = freelist_head(s);;) {
+    if (!--needed) return 1;
+    int n = index(overflow_element(s, i))->next_;
+    if (n == i) return 0;
+    i = n;
+  }
+}
+
+// Inserts into the index happen after write() returns, so check now that they will succeed.
+int Gen::check_index_space(uint64_t *key, int nkeys) {
+  int res = 0;
+  for (int i = 0; i < nkeys; i++) pending_inserts_[key_to_bucket(key[i])]++;
+  for (int i = 0; i < nkeys && !res; i++) {
+    int s = bucket_to_sector(key_to_bucket(key[i]));
+    if (sector_has_space(s)) continue;
+    clean_sector(s);  // reclaim entries for overwritten data
+    if (!sector_has_space(s)) res = -1;
+  }
+  for (int i = 0; i < nkeys; i++) {
+    auto it = pending_inserts_.find(key_to_bucket(key[i]));
+    if (!--it->second) pending_inserts_.erase(it);
+  }
+  return res;
 }
 
 void Gen::insert_lookaside(uint64_t key, Index *i) {
-  Lookaside l;
-  l.key_ = key;
-  l.index_ = *i;
-  lookaside_.put(l);
+  lookaside_.put(key, *i);
+  if (!i->next_) pending_inserts_[key_to_bucket(key)]++;
   debug_log_it(key, i, DEBUG_LOG_INSERT_LA);
 }
 
 int Gen::delete_lookaside(uint64_t key, Index *i) {
-  Lookaside l;
-  l.key_ = key;
-  l.index_ = *i;
-  int r = lookaside_.del(l);
+  int r = lookaside_.del(key, *i);
+  if (r && !i->next_) {
+    auto it = pending_inserts_.find(key_to_bucket(key));
+    if (!--it->second) pending_inserts_.erase(it);
+  }
   if (r) debug_log_it(key, i, DEBUG_LOG_DELETE_LA);
   return r;
 }
 
 int Gen::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer) {
+  if (io_error_) return -1;
   uint64_t len = value_len;
-  uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(uint64_t);
+  uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(len + hsize);
   uint64_t l = size_to_length(size);
   WriteBuffer *b = get_buffer(nkeys, l);
   debug_log_it(*key, 0, DEBUG_LOG_WRITE);
   if (!b) return -1;
+  if (io_error_) return -1;  // may have failed while waiting for the buffer
+  if (check_index_space(key, nkeys)) return -1;
   Data *d = (Data *)b->cur_;
   d->magic_ = DATA_MAGIC;
   d->write_serial_ = header_->write_serial_++;
@@ -1152,21 +1335,14 @@ int Gen::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn
   if (l != actual_len + hsize) memset(target + actual_len, 0, l - (actual_len + hsize));
   d->length_ = actual_len;
   d->size_ = size;
+  if (hdb()->chain_collisions_) chain_keys_for_write(d);  // before the hash, which covers the chain
 
-  // Calculate Hash
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-  blake3_hasher_update(&hasher, d, (uint8_t *)d->hash_ - (uint8_t *)d);
-  // Hash from chain start to end of block
-  blake3_hasher_update(&hasher, d->chain_, (uint8_t *)d + l - (uint8_t *)d->chain_);
-  blake3_hasher_finalize(&hasher, d->hash_, BLAKE3_OUT_LEN);
+  hash_data(d, d->hash_);
 
-  if (hdb()->chain_collisions_) chain_keys_for_write(d);
   Index index(d->offset_, KEY2TAG(*key), d->size_, 0, d->phase_);
+  b->cur_ += l;
   insert_log(key, nkeys, &index);
   for (int i = 0; i < nkeys; i++) insert_lookaside(key[i], &index);
-  b->last_ = b->cur_;
-  b->cur_ += l;
   return 0;
 }
 
@@ -1179,11 +1355,12 @@ void Gen::chain_keys_for_write(Data *d) {
 }
 
 int Gen::write_remove(uint64_t *key, int nkeys, Index *i) {
-  uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(uint64_t);
-  uint32_t size = length_to_size(hsize);
+  if (io_error_) return -1;
+  uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
+  uint32_t size = length_to_size(hsize + sizeof(Index));
   uint64_t l = size_to_length(size);
   WriteBuffer *b = get_buffer(nkeys, l);
-  if (!b) return -1;
+  if (!b || io_error_) return -1;
   Data *d = (Data *)b->cur_;
   d->magic_ = DATA_MAGIC;
   d->write_serial_ = header_->write_serial_++;
@@ -1200,20 +1377,14 @@ int Gen::write_remove(uint64_t *key, int nkeys, Index *i) {
   memset((void *)d->chain_, 0, nkeys * sizeof(KeyChain));
   for (int j = 0; j < nkeys; j++) d->chain_[j].key_ = key[j];
   DATA_TO_FOOTER(d)->nkeys_ = nkeys;
-  *(Index *)DATA_TO_PTR(d) = *i;
+  memcpy(DATA_TO_PTR(d), (void *)i, sizeof(Index));  // may be unaligned
   char *target = (char *)(b->cur_ + hsize + sizeof(Index));
   if (l != hsize + sizeof(Index)) memset(target, 0, l - hsize - sizeof(Index));
   d->length_ = sizeof(Index);
   d->size_ = size;
 
-  // Calculate Hash
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-  blake3_hasher_update(&hasher, d, (uint8_t *)d->hash_ - (uint8_t *)d);
-  blake3_hasher_update(&hasher, d->chain_, (uint8_t *)d + l - (uint8_t *)d->chain_);
-  blake3_hasher_finalize(&hasher, d->hash_, BLAKE3_OUT_LEN);
+  hash_data(d, d->hash_);
 
-  b->last_ = b->cur_;
   b->cur_ += l;
   return 0;
 }
@@ -1238,6 +1409,7 @@ int Gen::read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit) 
 Data *Gen::read_data(Index *i) {
   uint32_t l = size_to_length(i->size_);
   uint64_t o = data_offset_ + ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
+  uint64_t total = 0;
   void *buf = new_aligned(l);
   for (int x = 0; x < WRITE_BUFFERS; x++) {
     if (wbuf_[x].offset_ <= o && o + l <= wbuf_[x].offset_ + (wbuf_[x].cur_ - wbuf_[x].start_)) {
@@ -1245,11 +1417,12 @@ Data *Gen::read_data(Index *i) {
       goto Lfound;
     }
   }
-  if (verify_offset(this, i)) {
+  if (verify_offset(this, i) || is_overwritten(this, i)) {
     if (STALE_INDEX_RESULT)
       hdb()->warn("state index entry, slice %d generation %d offset %lld", slice_->islice_, igen_, o);
     goto Lreturn;
   }
+  total = total_;
   mutex_.unlock();
   if (pread(slice_->fd_, buf, l, (off_t)o) != l) {
     delete_aligned(buf);
@@ -1257,24 +1430,21 @@ Data *Gen::read_data(Index *i) {
     return (Data *)BAD_DATA;
   }
   mutex_.lock();
-  if (verify_offset(this, i)) goto Lreturn;
+  // The data was intact when the read started, and after an entire pass the position would be valid again.
+  if (verify_offset(this, i) || is_overwritten(this, i) || total_ - total >= data_size_) goto Lreturn;
 Lfound: {
   Data *d = (Data *)buf;
   if (d->remove_) goto Lreturn;
-  if (check_data(d, o, l, i->offset_)) goto Lreturn;
+  bool unverified = header_->unverified_ > (i->phase_ == committed_phase_ ? 1 : 0);
+  if (check_data(d, o, l, i->offset_, unverified)) goto Lreturn;  // errors are expected if unverified
 
-  // Verify Hash
-  if (hdb()->check_hash_) {
-    blake3_hasher hasher;
-    uint8_t hash[32];
-    blake3_hasher_init(&hasher);
-    blake3_hasher_update(&hasher, d, (uint8_t *)d->hash_ - (uint8_t *)d);
-    blake3_hasher_update(&hasher, d->chain_, (uint8_t *)d + l - (uint8_t *)d->chain_);
-    blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
-    if (memcmp(hash, d->hash_, 32) != 0) {
-      hdb()->err("hash mismatch reading data at offset %llu slice %d gen %d", o, slice_->islice_, igen_);
-      goto Lreturn_error;
-    }
+  bool hash_ok = true;
+  if (hdb()->check_hash_ || unverified)
+    hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
+  if (!hash_ok && unverified) goto Lreturn;  // overwritten before a crash
+  if (!hash_ok) {
+    hdb()->err("hash mismatch reading data at offset %llu slice %d gen %d", o, slice_->islice_, igen_);
+    goto Lreturn_error;
   }
 
   if (!SLICE_INDEX_MISMATCH_RESULT)  // fixup slice number
@@ -1293,16 +1463,8 @@ void Gen::find_indexes(uint64_t key, std::vector<Index> &rd) {
   int b = ((uint32_t)key) % buckets_;
   uint16_t tag = KEY2TAG(key);
   std::vector<Index> del;
-  unsigned int h = ((uint32_t)(key >> 32) ^ ((uint32_t)key));
-  Lookaside *la = &lookaside_.v_[(h % lookaside_.n_) * 4];
-  for (int a = 0; a < 4; a++) {
-    if (key == la[a].key_) {
-      if (!la[a].index_.next_)
-        rd.push_back(la[a].index_);
-      else
-        del.push_back(la[a].index_);
-    }
-  }
+  if (const std::vector<Index> *la = lookaside_.find(key))
+    for (const Index &i : *la) (i.next_ ? del : rd).push_back(i);
   if (!rd.size() || !hdb()->chain_collisions_) {
     foreach_contiguous_element(this, e, b, tmp) {
       Index *i = index(e);
@@ -1324,15 +1486,16 @@ void Gen::find_indexes(uint64_t key, std::vector<Index> &rd) {
 }
 
 int Gen::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
-  int r = 0;
+  bool error = false;
+  size_t before = hit.size();
   std::vector<Index> rd;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     find_indexes(key, rd);
-    if (!rd.size()) r = 2;
-    for (size_t x = 0; x < rd.size(); x++) r = read_element(&rd[x], key, hit) | r;
+    for (size_t x = 0; x < rd.size(); x++) error = read_element(&rd[x], key, hit) || error;
   }
-  return r;
+  if (error) return -1;
+  return hit.size() > before ? 0 : 1;
 }
 
 int Gen::next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit) {

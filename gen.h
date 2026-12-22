@@ -3,6 +3,7 @@
 #include "hashdb_internal.h"
 #include "slice.h"
 
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 
@@ -12,13 +13,14 @@ class WriteBuffer {
   uint8_t *start_{nullptr};
   uint8_t *cur_{nullptr};
   uint8_t *end_{nullptr};
-  uint8_t *last_{nullptr};
   int writing_{0};
   uint32_t phase_{0}, committed_phase_{0}, next_phase_{0};
   uint64_t offset_{0}, next_offset_{0};
   uint64_t pad_position_{0};
   uint64_t committed_write_position_{0};
   uint64_t committed_write_serial_{0};
+  uint64_t end_total_{0};  // Gen::total_ at the end of this buffer
+  uint64_t sequence_{0};   // order of submission
   ssize_t result_{0};
 
   void init(Gen *g, int i);
@@ -57,6 +59,9 @@ class Gen {
   uint32_t cur_write_{0};
   uint64_t log_position_{0};
   LookasideCache lookaside_;
+  std::unordered_map<int, int> pending_inserts_;  // uncommitted inserts (in lookaside_) by bucket
+  std::atomic<bool> io_error_{false};             // sticky: a write to disk failed, no more are accepted
+  bool opened_{false};
 
   std::condition_variable write_condition_;
   std::mutex mutex_;
@@ -64,6 +69,16 @@ class Gen {
   uint64_t committed_write_position_{0};
   uint64_t committed_write_serial_{0};
   uint32_t committed_phase_{0};
+  // Every record has a serial, and these are the serials following the last record which was:
+  //   submitted_: given to the I/O pool to write, committed_: written and indexed, synced_: made durable.
+  uint64_t submitted_serial_{0};
+  uint64_t synced_serial_{0};
+  int fsyncing_{0};     // a sync_upto() is in progress
+  int log_writing_{0};  // a log write is in progress
+  uint64_t write_sequence_{0};
+  // Bytes written to the data area since open(), including padding: as submitted, committed, of sync_header_, and
+  // of the header on disk.
+  uint64_t total_{0}, committed_total_{0}, snap_total_{0}, disk_total_{0};
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
   HDB *hdb();
@@ -71,23 +86,27 @@ class Gen {
   int log_phase() { return header_->index_serial_ & 1; }
 
   void alloc_header();
-  void init_header();
+  int init_header();
   int load_header();
   void write_header(Header *h);
   void free_header();
   void snap_header();
+  void set_committed(uint64_t position, uint64_t serial, uint32_t phase);
+  void init_committed();
   void alloc_index();
   void init_index();
   int load_index();
-  void write_index();
   void write_index_part(int p);
-  void write_upto_index_part(int p, int stop_on_marked = 0);
+  void begin_index_sync();
+  void end_index_sync();
+  void sync_index(int p, int stop_on_marked = 0);
+  int checkpoint();
   void complete_index_sync();
   void free_index();
   void free_bufs();
   void write_log_buffer();
   void write_buffer(int force_wrap = 0);
-  void compute_sizes(uint64_t asize = 0, uint32_t data_per_index = 16384);
+  int compute_sizes(uint64_t asize, uint32_t data_per_index);
   void init_debug_log();
   void debug_log_it(uint64_t key, Index *i, int tag);
   void dump_debug_log();
@@ -97,6 +116,12 @@ class Gen {
   int verify();
   int close();
 
+  // These, as most functions here, are called with the lock held and may release it while waiting.
+  void wait();
+  void commit_upto(uint64_t serial);
+  int sync_upto(uint64_t serial, int wait_msec = 0);
+
+  int datasync();
   int recovery();
   int recover_log();
   int recover_data();
@@ -114,7 +139,7 @@ class Gen {
   WriteBuffer *get_buffer(int nkeys, uint64_t data_len);
 
   int find_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
-  void insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
+  int insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   void delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   void set_element(Index *i, uint64_t key, bool phase, uint32_t size, uint32_t offset);
   void find_indexes(uint64_t key, std::vector<Index> &indexes);
@@ -123,6 +148,9 @@ class Gen {
   int delete_overflow_element(int e, int p, int b);
   void reserve_log_space(int nkeys);
   void insert_log(uint64_t *key, int nkeys, Index *i);
+  int key_to_bucket(uint64_t key) { return ((uint32_t)key) % buckets_; }
+  int sector_has_space(int s);
+  int check_index_space(uint64_t *key, int nkeys);
   void insert_lookaside(uint64_t key, Index *i);
   int delete_lookaside(uint64_t key, Index *i);
   void clean_sector(int s);
@@ -130,6 +158,7 @@ class Gen {
   void commit_log_entry(LogEntry *d);
   void commit_data(Data *d, int recovery = 0);
   void commit_buffer(uint8_t *start, uint8_t *end);
+  void discard_buffer(uint8_t *start, uint8_t *end);
   int check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recovery = 0);
   void chain_keys_for_write(Data *d);
 

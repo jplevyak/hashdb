@@ -75,6 +75,11 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
 #endif
   if ((fd_ = ::open(pathname_, O_CREAT | O_RDWR | O_DIRECT, S_IRUSR | S_IWUSR)) < 0)
     fail("unable to open '%s'", pathname_);
+  if (is_dir_) {  // make the entry for a new file durable
+    int dir_fd = ::open(layout_pathname_, O_RDONLY | O_DIRECTORY);
+    if (dir_fd < 0 || ::fsync(dir_fd)) hdb_->warn("unable to sync directory '%s'", layout_pathname_);
+    if (dir_fd >= 0) ::close(dir_fd);
+  }
   if (::fstat(fd_, &stat_buf)) fail("unable to stat '%s'", pathname_);
   block_size_ = SAFE_BLOCK_SIZE;
   if (!is_raw_) {
@@ -97,7 +102,7 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
     }
 #endif
   }
-  if (layout_size_ && size_ != layout_size_) {
+  if (layout_size_ && layout_size_ != HASHDB_SLICE_SIZE_MAX && size_ != layout_size_) {
     if (is_file_ || is_dir_) {
       if (ftruncate(fd_, layout_size_) < 0) fail("unable to truncate '%s'", pathname_);
     }
@@ -127,8 +132,8 @@ int Slice::open() {
 }
 
 int Slice::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
-  int r = 0;
-  for (const auto &g : gen_) r = g->read(key, hit) | r;
+  int r = 1;
+  for (const auto &g : gen_) r = combine_read_results(r, g->read(key, hit));
   return r;
 }
 
@@ -138,17 +143,9 @@ int Slice::might_exist(uint64_t key) {
   uint16_t tag = KEY2TAG(key);
   for (const auto &g : gen_) {
     std::lock_guard<std::mutex> lock(g->mutex_);
-    unsigned int h = ((uint32_t)(key >> 32) ^ ((uint32_t)key));
-    if (g->lookaside_.n_) {
-      Lookaside *la = &g->lookaside_.v_[(h % g->lookaside_.n_) * 4];
-      for (int a = 0; a < 4; a++) {
-        if (key == la[a].key_) {
-          if (!la[a].index_.next_) {
-            return 1;
-          }
-        }
-      }
-    }
+    if (const std::vector<Index> *la = g->lookaside_.find(key))
+      for (const Index &i : *la)
+        if (!i.next_) return 1;
     foreach_contiguous_element(g.get(), e, b, tmp) {
       Index *i = g->index(e);
       if (i->tag_ == tag && i->size_) {
@@ -170,35 +167,9 @@ int Slice::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::Serialize
   std::unique_lock<std::mutex> lock(g->mutex_);
   int res = g->write(key, nkeys, value_len, serializer);
   if (!res) {
-    if (mode == HashDB::SyncMode::Sync || mode == HashDB::SyncMode::Flush) {
-      WriteBuffer *b = &g->wbuf_[g->cur_write_];
-      if (mode == HashDB::SyncMode::Flush) {
-        g->write_buffer();
-        // wait_for_write_to_complete(b); // TODO: need to make this visible or reimplement?
-        // Wait for write to complete logic
-        while (b->writing_) b->gen_->write_condition_.wait(lock);
-      } else {
-        // wait_for_flush(b, hdb->sync_wait_msec);
-        // Wait for flush logic
-        int wait_msec = hdb_->sync_wait_msec_;
-        uint64_t o = b->next_offset_;
-        // Gen *g = b->gen; // Already have g
-        auto startt = std::chrono::high_resolution_clock::now();
-        auto donet = startt + std::chrono::milliseconds(wait_msec);
-        // Note: we need to handle the lock carefully here for timedwait
-        while (std::chrono::high_resolution_clock::now() < donet && b->next_offset_ == o && b->start_ != b->cur_) {
-          // pthread_cond_timedwait expects mutex locked.
-          // b->gen->mutex is g->mutex which IS locked.
-          auto now = std::chrono::high_resolution_clock::now();
-          auto remaining = donet - now;
-          if (remaining.count() > 0) g->write_condition_.wait_for(lock, remaining);
-        }
-        if (b->next_offset_ == o && b->start_ != b->cur_) {
-          if (!b->writing_) g->write_buffer();
-          while (b->writing_) b->gen_->write_condition_.wait(lock);
-        }
-      }
-    }
+    // Flush writes immediately, Sync may wait for a concurrent write to complete
+    if (mode != HashDB::SyncMode::Async)
+      res = g->sync_upto(g->header_->write_serial_, mode == HashDB::SyncMode::Sync ? hdb_->sync_wait_msec_ : 0);
   }
   return res;
 }
@@ -214,8 +185,7 @@ int Slice::verify() {
 }
 
 int Slice::close() {
-  for (const auto &g : gen_) {
-    g->close();
-  }
-  return 0;
+  int res = 0;
+  for (const auto &g : gen_) res |= g->close();
+  return res;
 }

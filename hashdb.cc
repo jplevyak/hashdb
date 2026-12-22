@@ -37,6 +37,8 @@ HashDB::HashDB() {}
 
 HDB::HDB() {}
 
+HDB::~HDB() { close(); }
+
 int HDB::err(cchar *format, ...) {
   va_list va;
   std::vector<char> s(strlen(format) + 100);
@@ -129,24 +131,22 @@ std::unique_ptr<HashDB> HashDB::create() { return std::make_unique<HDB>(); }
 
 int HashDB::slice(const char *pathname, uint64_t size, bool init) {
   HDB *hdb = ((HDB *)this);
+  int res = 0;
   {
     std::lock_guard<std::mutex> lock(hdb->mutex_);
     auto s = std::make_unique<Slice>(hdb, hdb->slice_.size(), pathname, size);
     for (int i = 0; i < hdb->init_generations_; i++) s->gen_.push_back(std::make_unique<Gen>(s.get(), i));
-    if (init) s->init();
+    if (init) res = s->init();
     hdb->slice_.push_back(std::move(s));
   }
-  return 0;
+  return res;
 }
 
 static void *sync_main(void *data) {
   HDB *hdb = (HDB *)data;
   std::unique_lock<std::mutex> lock(hdb->mutex_);
-  while (1) {
-    if (hdb->sync_condition_.wait_for(lock, std::chrono::seconds(SYNC_PERIOD)) == std::cv_status::timeout) {
-      continue;
-    }
-    if (hdb->exiting_) break;
+  // Check exiting_ before waiting: close() may have been called before this thread started.
+  while (!hdb->sync_condition_.wait_for(lock, std::chrono::seconds(SYNC_PERIOD), [hdb] { return hdb->exiting_; })) {
     for (const auto &s : hdb->slice_)
       for (const auto &g : s->gen_) g->periodic_sync();
   }
@@ -166,9 +166,14 @@ int HashDB::open(int options) {
     hdb->thread_pool_allocated_ = 1;
   } else
     hdb->thread_pool_allocated_ = 0;
+  // Separate, as jobs in thread_pool_ wait for these.  Each generation writes at most one data and one log buffer.
+  size_t gens = 0;
+  for (const auto &s : hdb->slice_) gens += s->gen_.size();
+  hdb->io_pool_ = std::make_unique<ThreadPool>(2 * gens);
   int r = open_slices(hdb);
   if (!r) {
     assert(!hdb->sync_thread_.joinable());
+    hdb->exiting_ = 0;
     hdb->sync_thread_ = ThreadPool::thread_create(sync_main, this);
   }
   return r;
@@ -181,9 +186,9 @@ int HashDB::reinitialize() {
 
 int HashDB::read(uint64_t key, std::vector<Extent> &hit) {
   HDB *hdb = ((HDB *)this);
-  int r = 0;
-  for (const auto &s : hdb->slice_) r = s->read(key, hit) | r;
-  return 0;
+  int r = 1;
+  for (const auto &s : hdb->slice_) r = combine_read_results(r, s->read(key, hit));
+  return r;
 }
 
 int HashDB::next(uint64_t key, void *old_data, std::vector<Extent> &hit) {
@@ -194,12 +199,7 @@ int HashDB::next(uint64_t key, void *old_data, std::vector<Extent> &hit) {
   Slice *s = hdb->slice_[d->slice_].get();
   if ((int)d->gen_ >= s->gen_.size()) return -1;
   Gen *g = s->gen_[d->gen_].get();
-  int r = 0;
-  {
-    std::lock_guard<std::mutex> lock(g->mutex_);
-    r = g->next(key, d, hit);
-  }
-  return r;
+  return g->next(key, d, hit);  // takes the lock
 }
 
 struct Reader {
@@ -222,18 +222,16 @@ struct Reader {
 
 static void *do_read_job(Reader *r) {
   if (r->head->found > 0) {
-    r->result = r->s->read(r->key, r->hit) | r->result;
+    r->result = r->s->read(r->key, r->hit);
   }
   if (r->pending_count->fetch_sub(1) == 1) {
     Reader *head = r->head;
     std::vector<HashDB::Extent> hits;
-    ssize_t total_result = 0;
+    int total_result = 1;  // a miss, also when found == 0
     for (int i = 0; i < head->found; i++) {
       hits.insert(hits.end(), head[i].hit.begin(), head[i].hit.end());
-      total_result |= head[i].result;
+      total_result = combine_read_results(total_result, head[i].result);
     }
-    // For found==0 case, head->found is 0, loops don't run, hits empty. result is head[0].result (set to 1).
-    if (head->found == 0) total_result = head[0].result;
 
     if (head->callback) head->callback(total_result, hits);
     delete r->pending_count;
@@ -256,10 +254,8 @@ int HashDB::read(uint64_t key, ReadCallback callback, bool immediate_miss) {
 
   std::atomic<int> *pending = new std::atomic<int>(size);
 
-  areader[0].s = hdb->slice_[0].get();
   areader[0].found = found;
   areader[0].callback = callback;
-  areader[0].result = !found;
 
   for (int i = 0; i < size; i++) {
     areader[i].pending_count = pending;
@@ -323,15 +319,8 @@ static void *do_write_job(Writer *w) {
 int HashDB::write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback,
                   SyncMode mode) {
   HDB *hdb = ((HDB *)this);
-#ifdef HELGRIND
-  hdb->mutex_.lock();
-#endif
-  int s = hdb->current_write_slice_;
-  hdb->current_write_slice_ = s + 1;  // race is OK, just looking for distribution
-#ifdef HELGRIND
-  hdb->mutex_.unlock();
-#endif
-  if (!callback) return hdb->slice_[s % hdb->slice_.size()]->write(key, nkeys, value_len, serializer, mode);
+  size_t s = hdb->current_write_slice_++ % hdb->slice_.size();
+  if (!callback) return hdb->slice_[s]->write(key, nkeys, value_len, serializer, mode);
 #ifdef INCOMPLETE_REPLICATION_CODE
   {
     int r = 0;
@@ -372,40 +361,6 @@ int HashDB::write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn seri
   return 0;
 }
 
-static inline int cmp_wpos(uint64_t wpos1, int phase1, uint64_t wpos2, int phase2) {
-  if (phase1 == phase2) return wpos1 < wpos2 ? -1 : ((wpos1 == wpos2) ? 0 : 1);
-  return wpos1 > wpos2 ? -1 : ((wpos1 == wpos2) ? 0 : 1);
-}
-
-static inline void wait_for_write_commit(Gen *g, uint64_t wpos, int phase) {
-  while (cmp_wpos(wpos, phase, g->committed_write_position_, g->committed_phase_) < 0) {
-    WriteBuffer &w = g->wbuf_[g->cur_write_];
-    if (cmp_wpos(wpos, phase, w.offset_ - g->data_offset_ + (w.cur_ - w.start_), w.phase_) < 0) g->write_buffer();
-    std::unique_lock<std::mutex> lock(g->mutex_, std::adopt_lock);
-    g->write_condition_.wait(lock);
-    lock.release();
-  }
-}
-
-static inline void wait_for_log_flush(Gen *g, int wait_msec) {
-  uint64_t wpos = g->header_->write_position_;
-  int phase = g->header_->phase_;
-  auto startt = std::chrono::high_resolution_clock::now();
-  auto donet = startt + std::chrono::milliseconds(wait_msec);
-  while (std::chrono::high_resolution_clock::now() < donet &&
-         cmp_wpos(wpos, phase, g->committed_write_position_, g->committed_phase_) < 0) {
-    std::unique_lock<std::mutex> lock(g->mutex_, std::adopt_lock);
-    auto now = std::chrono::high_resolution_clock::now();
-    auto remaining = donet - now;
-    if (remaining.count() > 0) g->write_condition_.wait_for(lock, remaining);
-    lock.release();
-  }
-  if (cmp_wpos(wpos, phase, g->committed_write_position_, g->committed_phase_) < 0) {
-    wait_for_write_commit(g, g->header_->write_position_, g->header_->phase_);
-    g->write_log_buffer();
-  }
-}
-
 static void *do_remove_job(Writer *w) {
   w->result = w->s->hdb_->remove(w->old_data, nullptr, w->mode);
   if (w->pending_count->fetch_sub(1) == 1) {
@@ -432,17 +387,13 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
       Index iindex(d->offset_, 0, d->size_, 0, d->phase_);
       std::vector<uint64_t> keys(d->nkeys_);
       for (uint32_t j = 0; j < d->nkeys_; j++) keys[j] = d->chain_[j].key_;
-      r = g->write_remove(keys.data(), d->nkeys_, &dindex) | r;
+      r = g->write_remove(keys.data(), d->nkeys_, &dindex);
+      if (r) return r;
       for (int i = 0; i < (int)d->nkeys_; i++)
         if (!g->delete_lookaside(keys[i], &iindex)) g->insert_lookaside(keys[i], &dindex);
       g->insert_log(keys.data(), d->nkeys_, &dindex);
-      if (mode == SyncMode::Sync || mode == SyncMode::Flush) {
-        if (mode == SyncMode::Flush) {
-          wait_for_write_commit(g, g->header_->write_position_, g->header_->phase_);
-          if (g->lbuf_[g->cur_log_].start_ != g->lbuf_[g->cur_log_].cur_) g->write_log_buffer();
-        } else
-          wait_for_log_flush(g, hdb->sync_wait_msec_);
-      }
+      if (mode != SyncMode::Async)
+        r = g->sync_upto(g->header_->write_serial_, mode == SyncMode::Sync ? hdb->sync_wait_msec_ : 0);
     }
     return r;
   }
@@ -464,7 +415,7 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
 
 int HashDB::get_keys(void *old_data, std::vector<uint64_t> &keys) {
   Data *d = PTR_TO_DATA(old_data);
-  if (d->magic_ == DATA_MAGIC) return -1;
+  if (d->magic_ != DATA_MAGIC) return -1;
   for (int i = 0; i < (int)d->nkeys_; i++) keys.push_back(d->chain_[i].key_);
   return 0;
 }
@@ -496,8 +447,10 @@ int HashDB::close() {
       hdb->sync_thread_.join();
     }
   }
+  if (hdb->thread_pool_allocated_) thread_pool_.reset();  // completes the outstanding operations
   int res = close_slices(hdb);
   hdb->mutex_.lock();
+  hdb->io_pool_.reset();
   for (const auto &s : hdb->slice_) {
     s->gen_.clear();  // no-race here
     ::close(s->fd_);
@@ -508,9 +461,6 @@ int HashDB::close() {
     s->fd_ = -1;
   }
   hdb->free_slices();
-  if (hdb->thread_pool_allocated_) {
-    thread_pool_.reset();
-  }
   hdb->mutex_.unlock();
   return res;
 }
@@ -550,6 +500,7 @@ void HDB::crash() {
   if (hdb->thread_pool_allocated_) {
     thread_pool_.reset();
   }
+  hdb->io_pool_.reset();
   hdb->mutex_.unlock();
   // We don't delete HDB itself, test caller should handle object life cycle?
   // But caller can't delete it easily if we don't clean up well.
@@ -655,20 +606,21 @@ int HashDB::write(uint64_t *key, int nkeys, const void *data, int len, WriteCall
   return write(
       key, nkeys, len,
       [data, len](std::span<uint8_t> buf) {
-        memcpy(buf.data(), data, len);
+        if (len) memcpy(buf.data(), data, len);
         return len;
       },
       callback, mode);
 }
 
 int HashDB::write(uint64_t key, const void *data, int len, WriteCallback callback, SyncMode mode) {
-  if (mode == SyncMode::Sync) return write(&key, 1, data, len, callback, mode);
+  // without a callback the caller cannot know when "data" may be reused, so copy it before returning
+  if (!callback) return write(&key, 1, data, len, nullptr, mode);
   uint64_t *k = new uint64_t(key);
   return write(
       k, 1, data, len,
       [k, callback](int res) {
         delete k;
-        if (callback) callback(res);
+        callback(res);
       },
       mode);
 }

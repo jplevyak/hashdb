@@ -1,0 +1,592 @@
+// Regression tests.  Each test runs in its own process and temporary directory, all in parallel, so that
+// crashes and hangs are reported as failures.  Usage: test_regress [test name]...
+#include "gen.h"
+#include "hdb.h"
+#include "slice.h"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <map>
+#include <random>
+#include <string>
+
+using Mode = HashDB::SyncMode;
+using Hits = std::vector<HashDB::Extent>;
+
+static const uint64_t SIZE = 100000000;
+static const int TIMEOUT = 60;  // seconds
+
+#define CHECK(_c)                                                  \
+  do {                                                             \
+    if (!(_c)) {                                                   \
+      fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #_c); \
+      _exit(1);                                                    \
+    }                                                              \
+  } while (0)
+
+// Intercept I/O: call a function in the middle of a read, and hold up the completion of a write.
+static std::function<void()> during_read;
+static std::atomic<off_t> hold_offset{-1};
+static std::atomic<int> held{0};
+
+extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+  size_t first = 0;
+  if (during_read && count > ATOMIC_WRITE_SIZE) {
+    first = ATOMIC_WRITE_SIZE;
+    if (syscall(SYS_pread64, fd, buf, first, offset) != (ssize_t)first) return -1;
+    auto f = std::move(during_read);
+    during_read = nullptr;
+    f();
+  }
+  ssize_t r = syscall(SYS_pread64, fd, (char *)buf + first, count - first, offset + first);
+  return r < 0 ? r : r + first;
+}
+
+extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+  ssize_t r = syscall(SYS_pwrite64, fd, buf, count, offset);
+  off_t h = hold_offset;
+  if (h >= offset && h < offset + (off_t)count) {
+    held = 1;
+    while (hold_offset >= 0) usleep(100);
+    held = 0;
+  }
+  return r;
+}
+
+static std::unique_ptr<HashDB> open_db(int data_per_index = 0, int options = 0, int slices = 1) {
+  auto db = HashDB::create();
+  if (data_per_index) db->init_data_per_index_ = data_per_index;
+  for (int i = 0; i < slices; i++) {
+    std::string dir = "s" + std::to_string(i);
+    mkdir(dir.c_str(), 0700);
+    CHECK(!db->slice(dir.c_str(), SIZE));
+  }
+  CHECK(!db->open(options));
+  return db;
+}
+
+// Read the single value of a key.  Returns the result of read().
+static int get(HashDB *db, uint64_t key, std::string *value = nullptr) {
+  Hits hits;
+  int r = db->read(key, hits);
+  if (r == 0) CHECK(hits.size() == 1);
+  if (value && hits.size()) value->assign((char *)hits[0].data, hits[0].len);
+  for (auto &h : hits) db->free_chunk(h.data);
+  return r;
+}
+
+static bool has(HashDB *db, uint64_t key, const std::string &expected) {
+  std::string v;
+  return get(db, key, &v) == 0 && v == expected;
+}
+
+static int put(HashDB *db, uint64_t key, const std::string &v, Mode mode = Mode::Async) {
+  return db->write(key, v.data(), v.size(), mode);
+}
+
+static void wait_for(std::atomic<int> &n, int expected) {
+  while (n != expected) usleep(1000);  // bounded by the alarm
+}
+
+// The lookaside dropped entries when a hash bucket was full.
+static void random_keys() {
+  std::mt19937_64 rng(1);
+  std::vector<uint64_t> keys(20000);
+  auto db = open_db(1024);
+  for (auto &k : keys) {
+    k = rng();
+    CHECK(!put(db.get(), k, std::to_string(k)));
+  }
+  for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
+  CHECK(!db->close());
+  db = open_db(1024);
+  for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
+}
+
+// Keys which did not fit in the index were dropped although the write succeeded.
+static void index_full() {
+  std::mt19937_64 rng(2);
+  std::vector<uint64_t> keys;
+  auto db = open_db();
+  int failed = 0;
+  for (int i = 0; i < 20000; i++) {
+    uint64_t k = rng();
+    if (put(db.get(), k, std::to_string(k)))
+      failed++;
+    else
+      keys.push_back(k);
+  }
+  CHECK(failed && keys.size() > 3000);
+  for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
+  CHECK(!db->close());
+  db = open_db();
+  for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
+}
+
+// The header size was computed with the wrong size for each key.
+static void multiple_keys() {
+  for (int nkeys : {2, 3, 26, 27, 28, 53, 60}) {
+    std::vector<uint64_t> keys;
+    for (int i = 0; i < nkeys; i++) keys.push_back(nkeys * 1000003ull + i * 7919);
+    std::string v = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    auto db = open_db(0, HashDB::HDB_CHECK_HASH);
+    CHECK(!db->write(keys.data(), nkeys, v.data(), v.size(), Mode::Flush));
+    for (auto k : keys) CHECK(has(db.get(), k, v));
+    Hits hits;
+    CHECK(!db->read(keys[1], hits) && hits.size() == 1);
+    CHECK(!db->remove(hits[0].data));
+    db->free_chunk(hits[0].data);
+    for (auto k : keys) CHECK(get(db.get(), k) == 1);
+    CHECK(!db->close());
+    db = open_db();
+    for (auto k : keys) CHECK(get(db.get(), k) == 1);
+  }
+}
+
+// Sizes just under a change of size class were encoded as 0.
+static void value_sizes() {
+  auto db = open_db(0, HashDB::HDB_CHECK_HASH);
+  std::map<uint64_t, std::string> values;
+  std::vector<int> sizes = {0, 1, 420, 421, 512, 130000, 130467, 130468, 130469, 130900, 130980, 131072, 1000000};
+  for (int n : sizes) {
+    uint64_t k = 77 + values.size();
+    values[k] = std::string(n, 'a' + values.size());
+    CHECK(!put(db.get(), k, values[k], Mode::Flush));
+  }
+  CHECK(put(db.get(), 1, std::string(1024 * 1024, 'x')) == -1);
+  for (auto &[k, v] : values) CHECK(has(db.get(), k, v));
+  CHECK(!db->close());
+  db = open_db(0, HashDB::HDB_CHECK_HASH);
+  for (auto &[k, v] : values) CHECK(has(db.get(), k, v));
+}
+
+// Async writes indexed past the slices, and async reads always used slice 0 first.
+static void async_slices() {
+  auto db = open_db(0, 0, 3);
+  std::atomic<int> done{0}, failed{0};
+  std::vector<std::string> values;
+  for (int i = 0; i < 60; i++) values.push_back("value " + std::to_string(i));
+  for (int i = 0; i < 60; i++)
+    CHECK(!db->write(
+        1000 + i, values[i].data(), values[i].size(),
+        [&](int r) {
+          if (r) failed++;
+          done++;
+        },
+        i % 10 ? Mode::Async : Mode::Sync));
+  wait_for(done, 60);
+  CHECK(!failed);
+  for (int i = 0; i < 60; i++) CHECK(has(db.get(), 1000 + i, values[i]));
+  done = 0;
+  for (int i = 0; i < 61; i++)
+    db->read(1000 + i, [&, i](int r, Hits hits) {
+      if (i == 60) {
+        if (r != 1 || hits.size()) failed++;
+      } else if (r || hits.size() != 1 || std::string((char *)hits[0].data, hits[0].len) != values[i])
+        failed++;
+      for (auto &h : hits) db->free_chunk(h.data);
+      done++;
+    });
+  wait_for(done, 61);
+  CHECK(!failed);
+}
+
+// Without a callback the data was used after write() returned.
+static void write_copies() {
+  auto db = open_db();
+  char buf[16];
+  for (int i = 0; i < 100; i++) {
+    snprintf(buf, sizeof(buf), "%015d", i);
+    CHECK(!db->write(500 + i, buf, 15));
+    memset(buf, 'X', sizeof(buf));
+  }
+  for (int i = 0; i < 100; i++) {
+    snprintf(buf, sizeof(buf), "%015d", i);
+    CHECK(has(db.get(), 500 + i, buf));
+  }
+}
+
+// close() hung if called before the sync thread was waiting.
+static void open_close() {
+  for (int i = 0; i < 200; i++) CHECK(!open_db()->close());
+}
+
+// The periodic sync never ran.
+static void periodic_sync() {
+  pid_t pid = fork();
+  if (!pid) {
+    auto db = open_db();
+    CHECK(!put(db.get(), 7, "periodic"));
+    sleep(SYNC_PERIOD + 2);
+    _exit(0);  // crash
+  }
+  int status = -1;
+  CHECK(waitpid(pid, &status, 0) == pid && !status);
+  CHECK(has(open_db().get(), 7, "periodic"));
+}
+
+// close() did not save index parts which were changed after they were last written.
+static void close_saves_index() {
+  std::mt19937_64 rng(3);
+  std::vector<uint64_t> keys(1000);
+  std::string big(900000, 'b');
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  CHECK(g->index_parts_ > 1);
+  for (int i = 0; i < 80; i++) CHECK(!put(db.get(), rng(), big));
+  CHECK(g->sync_part_ > 0);
+  for (auto &k : keys) CHECK(!put(db.get(), k = rng(), "small"));
+  CHECK(!db->close());
+  db = open_db(1024);
+  for (auto k : keys) CHECK(has(db.get(), k, "small"));
+}
+
+// Databases were created with the default data_per_index, but opened with the configured one.
+static void data_per_index() {
+  auto db = open_db(4096);
+  CHECK(!put(db.get(), 9, "configured"));
+  CHECK(!db->close());
+  CHECK(has(open_db(4096).get(), 9, "configured"));
+  CHECK(has(open_db().get(), 9, "configured"));  // an existing database keeps its layout
+}
+
+// The data overran the end of the slice.
+static void slice_size() {
+  auto db = open_db(1024);
+  std::string v(500000, 'v');
+  for (int i = 0; i < 300; i++) CHECK(!put(db.get(), i, v));  // wraps
+  CHECK(!db->close());
+  struct stat st;
+  CHECK(!stat("s0/hashdb.data", &st));
+  CHECK((uint64_t)st.st_size <= SIZE);
+  db = open_db(1024);
+  int found = 0;
+  for (int i = 0; i < 300; i++) {
+    std::string r;
+    int res = get(db.get(), i, &r);
+    CHECK(res == 1 || (res == 0 && r == v));
+    found += !res;
+  }
+  CHECK(found > 150 && found < 200);
+  CHECK(has(db.get(), 299, v));
+}
+
+// Padding was written from the wrong buffer, and used the last record even if there was none.
+static void wrap_after_open() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  std::string v(900000, 'w');
+  uint64_t n = g->data_size_ / size_to_length(length_to_size(v.size() + 92));
+  for (uint64_t i = 0; i < n; i++) CHECK(!put(db.get(), i, v));
+  CHECK(!db->close());
+  db = open_db(1024);
+  g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  uint64_t end = g->header_->write_position_;
+  CHECK(end < g->data_size_ && !g->header_->phase_);
+  CHECK(!put(db.get(), n, v, Mode::Flush));
+  CHECK(g->header_->phase_);
+  CHECK(has(db.get(), n, v) && has(db.get(), n - 1, v) && get(db.get(), 0) == 1);
+  // the rest of the data area must be padding records
+  int fd = open("s0/hashdb.data", O_RDONLY);
+  CHECK(fd >= 0);
+  while (end < g->data_size_) {
+    Data d;
+    CHECK(pread(fd, (void *)&d, sizeof(d), g->data_offset_ + end) == sizeof(d));
+    CHECK(d.magic_ == DATA_MAGIC && d.padding_ && d.offset_ == end / ATOMIC_WRITE_SIZE && d.size_);
+    end += size_to_length(d.size_);
+  }
+  CHECK(end == g->data_size_);
+  ::close(fd);
+}
+
+static void return_codes() {
+  auto db = open_db();
+  CHECK(get(db.get(), 0) == 1);  // key 0 matched empty lookaside entries
+  CHECK(get(db.get(), 5) == 1);
+  uint64_t keys[2] = {0, 5};
+  CHECK(!db->write(keys, 2, "x", 1, Mode::Flush));
+  Hits hits;
+  CHECK(db->read(5, hits) == 0 && hits.size() == 1);
+  std::vector<uint64_t> k;
+  CHECK(!db->get_keys(hits[0].data, k) && k == std::vector<uint64_t>({0, 5}));
+  CHECK(db->read(6, hits) == 1);  // a miss although "hits" is not empty
+  db->free_chunk(hits[0].data);
+  CHECK(!db->verify());
+  CHECK(!db->dump_debug());
+}
+
+static void default_size() {
+  CHECK(!put(open_db().get(), 3, "three", Mode::Flush));  // destroyed without close()
+  auto db = HashDB::create();
+  CHECK(!db->slice("s0/hashdb.data"));
+  CHECK(!db->open());
+  CHECK(has(db.get(), 3, "three"));
+}
+
+// next() deadlocked, and the hash did not cover the chain.
+static void chained() {
+  auto db = HashDB::create();
+  db->chain_collisions_ = true;
+  CHECK(!db->slice(".", SIZE) && !db->open(HashDB::HDB_CHECK_HASH));
+  CHECK(!put(db.get(), 11, "old", Mode::Flush));
+  CHECK(!put(db.get(), 11, "new", Mode::Flush));
+  Hits hits, older;
+  CHECK(!db->read(11, hits) && hits.size() == 1 && !memcmp(hits[0].data, "new", 3));
+  CHECK(!db->next(11, hits[0].data, older) && older.size() == 1 && !memcmp(older[0].data, "old", 3));
+  db->free_chunk(hits[0].data);
+  db->free_chunk(older[0].data);
+}
+
+// Failed writes to disk were indexed and reported as successful.
+static void write_error() {
+  auto db = open_db();
+  CHECK(!put(db.get(), 1, "good", Mode::Flush));
+  signal(SIGXFSZ, SIG_IGN);
+  struct rlimit old, limit;
+  CHECK(!getrlimit(RLIMIT_FSIZE, &old));
+  limit = old;
+  limit.rlim_cur = 4096;  // fail all but the header
+  CHECK(!setrlimit(RLIMIT_FSIZE, &limit));
+  CHECK(!put(db.get(), 2, "async"));
+  CHECK(put(db.get(), 3, "flush", Mode::Flush) == -1);
+  CHECK(put(db.get(), 4, "later") == -1);
+  CHECK(get(db.get(), 2) == 1 && get(db.get(), 3) == 1);
+  CHECK(has(db.get(), 1, "good"));
+  CHECK(db->close());
+  CHECK(!setrlimit(RLIMIT_FSIZE, &old));
+  db = open_db();
+  CHECK(has(db.get(), 1, "good"));
+  CHECK(get(db.get(), 3) == 1);
+  CHECK(!put(db.get(), 3, "retry", Mode::Flush));
+  CHECK(has(db.get(), 3, "retry"));
+}
+
+// Run in another process which then exits without closing: f must not destroy the database.
+template <class F>
+static void crash_after(F f) {
+  fflush(stdout);
+  pid_t pid = fork();
+  if (!pid) {
+    alarm(TIMEOUT);
+    f();
+    _exit(0);
+  }
+  int status = -1;
+  CHECK(waitpid(pid, &status, 0) == pid && !status);
+}
+
+// Neither waited for the remove to be written.
+static void durable_remove() {
+  for (Mode mode : {Mode::Flush, Mode::Sync}) {
+    crash_after([mode] {
+      auto db = open_db();
+      CHECK(!put(db.get(), 1, "removed", Mode::Flush));
+      Hits hits;
+      CHECK(!db->read(1, hits) && hits.size() == 1);
+      CHECK(!db->remove(hits[0].data, mode));
+      db.release();
+    });
+    CHECK(get(open_db().get(), 1) == 1);
+  }
+}
+
+// The header on disk was not updated often enough to recover from.
+static void crash_after_wrap() {
+  std::string v(200000, 'c');
+  crash_after([&] {
+    auto db = open_db();
+    for (int i = 0; i < 1300; i++) CHECK(!put(db.get(), i, v));  // more than two passes
+    CHECK(!put(db.get(), 5000, "last", Mode::Flush));
+    db.release();
+  });
+  auto db = open_db();
+  CHECK(has(db.get(), 5000, "last"));
+  for (int i = 1300 - 450; i < 1300; i++) CHECK(has(db.get(), i, v));
+}
+
+// Writes which were lost must not reappear once those which replace the missing ones have been written.
+static void lost_stay_lost() {
+  uint64_t start = 0;
+  int pipes[2];
+  CHECK(!pipe(pipes));
+  crash_after([&] {
+    auto db = open_db();
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    uint64_t s = g->data_offset_ + g->header_->write_position_;
+    CHECK(::write(pipes[1], &s, sizeof(s)) == sizeof(s));
+    for (int i = 0; i < 100; i++) CHECK(!put(db.get(), 100 + i, "same size"));
+    CHECK(!put(db.get(), 200, "same size", Mode::Flush));
+    db.release();
+  });
+  CHECK(::read(pipes[0], &start, sizeof(start)) == sizeof(start));
+  int fd = open("s0/hashdb.data", O_WRONLY);
+  char zeros[ATOMIC_WRITE_SIZE] = {};
+  CHECK(fd >= 0 && pwrite(fd, zeros, sizeof(zeros), start + 50 * ATOMIC_WRITE_SIZE) == sizeof(zeros) && !fsync(fd));
+  ::close(fd);
+  for (int pass = 0; pass < 3; pass++) {
+    auto db = open_db();
+    for (int i = 0; i <= 100; i++) CHECK(get(db.get(), 100 + i) == (i < 50 ? 0 : 1));
+    CHECK(!put(db.get(), 1000 + pass, "same size", Mode::Flush));
+    CHECK(!db->close());
+  }
+}
+
+// A read returned a mix of the old and new data if this was overwritten while it was being read.
+//   0: the write is in progress when the read ends, 1: an entire pass is written during the read,
+//   2: the write is in progress when the read starts, and the read ends at the same position in the next pass
+static void overwritten_during_read() {
+  for (int variant = 0; variant < 3; variant++) {
+    auto db = HashDB::create();
+    db->write_buffer_size_ = 256 << 10;
+    db->init_data_per_index_ = 512;
+    CHECK(!db->slice(".", 4 << 20, true) && !db->open());
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    uint64_t n = 1000;
+    std::string v(4000, 'v'), filler(4000, 'f');
+    auto position = [&] {
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      return std::make_pair(g->header_->write_position_, g->header_->phase_);
+    };
+    auto fill = [&] { CHECK(!put(db.get(), n++, filler)); };
+    auto fill_to = [&](uint32_t phase, uint64_t pos) {
+      while (position().second != phase || position().first < pos) fill();  // submits a buffer at a time
+      CHECK(!put(db.get(), n++, filler, Mode::Flush));
+    };
+    fill_to(0, 300 << 10);
+    uint64_t at = position().first;
+    CHECK(!put(db.get(), 1, v, Mode::Flush));
+    fill_to(1, 8 << 10);  // the next pass, not yet overwritten
+    CHECK(has(db.get(), 1, v));
+    auto start_overwriting = [&] {
+      hold_offset = g->data_offset_ + at;
+      while (position().first <= at) fill();  // no more, as that would wait for the write being held
+      while (!held) usleep(100);
+    };
+    auto next_pass = [&] {
+      hold_offset = -1;
+      // stop as soon as the position has passed, which for 2 is just less than an entire pass
+      fill_to(0, 0);
+      while (position().first < at + (8 << 10)) CHECK(!put(db.get(), n++, filler, Mode::Flush));
+    };
+    if (variant == 0) during_read = start_overwriting;
+    if (variant == 1) during_read = next_pass;
+    if (variant == 2) {
+      start_overwriting();
+      during_read = next_pass;
+    }
+    std::string r;
+    int res = get(db.get(), 1, &r);
+    CHECK(res == 1 || (res == 0 && r == v));
+    during_read = nullptr;
+    hold_offset = -1;
+    CHECK(!db->close());
+  }
+}
+
+// Waiting for writes in the thread pool which was to do them.  Also close() completes outstanding operations.
+static void many_sync_callbacks() {
+  auto db = HashDB::create();
+  db->concurrency_ = 2;
+  CHECK(!db->slice(".", SIZE) && !db->open());
+  std::atomic<int> done{0}, failed{0};
+  for (int i = 0; i < 200; i++)
+    CHECK(!db->write(
+        i, "value", 5,
+        [&](int r) {
+          failed += r != 0;
+          done++;
+        },
+        i % 2 ? Mode::Sync : Mode::Flush));
+  CHECK(!db->close());
+  CHECK(done == 200 && !failed);
+}
+
+// A failure to read the header reinitialized the database.
+static void header_read_error() {
+  CHECK(!put(open_db().get(), 1, "precious", Mode::Flush));
+  {
+    auto db = HashDB::create();
+    CHECK(!db->slice("s0", SIZE));
+    int fd = open("s0/hashdb.data", O_WRONLY);  // reads fail, writes would succeed
+    CHECK(fd >= 0 && dup2(fd, ((HDB *)db.get())->slice_[0]->fd_) >= 0);
+    ::close(fd);
+    CHECK(db->open());
+    db->close();
+  }
+  CHECK(has(open_db().get(), 1, "precious"));
+}
+
+static const std::map<std::string, void (*)()> tests = {
+#define T(_t) {#_t, _t}
+    T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
+    T(open_close),        T(periodic_sync),  T(data_per_index), T(slice_size),  T(return_codes), T(default_size),
+    T(close_saves_index), T(chained),        T(write_error),   T(header_read_error),
+    T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),
+    T(overwritten_during_read),
+#undef T
+};
+
+int main(int argc, char **argv) {
+  std::vector<std::string> names;
+  for (int i = 1; i < argc; i++) names.push_back(argv[i]);
+  if (names.empty())
+    for (auto &t : tests) names.push_back(t.first);
+  struct Child {
+    std::string name, dir;
+  };
+  std::map<pid_t, Child> children;
+  for (auto &name : names) {
+    auto t = tests.find(name);
+    if (t == tests.end()) {
+      fprintf(stderr, "unknown test '%s'\n", name.c_str());
+      return 1;
+    }
+    char dir[] = "test_regress.XXXXXX";
+    if (!mkdtemp(dir)) {
+      perror("mkdtemp");
+      return 1;
+    }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+      perror("fork");
+      return 1;
+    }
+    if (!pid) {
+      if (chdir(dir) || !freopen("log", "w", stdout) || dup2(1, 2) < 0) _exit(1);
+      setvbuf(stdout, nullptr, _IONBF, 0);
+      alarm(TIMEOUT);
+      t->second();
+      exit(0);
+    }
+    children[pid] = {name, dir};
+  }
+  int failed = 0, status;
+  for (pid_t pid; (pid = wait(&status)) > 0;) {
+    auto &c = children[pid];
+    if (!status) {
+      printf("PASS: %s\n", c.name.c_str());
+    } else {
+      failed++;
+      printf("FAIL: %s: %s %d\n", c.name.c_str(), WIFSIGNALED(status) ? "signal" : "exit",
+             WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+      if (FILE *f = fopen((c.dir + "/log").c_str(), "r")) {
+        char line[512];
+        for (int n = 0; n < 40 && fgets(line, sizeof(line), f); n++) printf("    %s", line);
+        fclose(f);
+      }
+    }
+    for (auto f : {"/log", "/hashdb.data", "/s0/hashdb.data", "/s1/hashdb.data", "/s2/hashdb.data"})
+      unlink((c.dir + f).c_str());
+    for (auto d : {"/s0", "/s1", "/s2", ""}) rmdir((c.dir + d).c_str());
+  }
+  printf("%zu tests, %d failed\n", names.size(), failed);
+  return failed != 0;
+}

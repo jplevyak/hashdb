@@ -118,7 +118,10 @@ inline std::thread ThreadPool::thread_create(void *(*pfn)(void *), void *arg) { 
 
 // the destructor joins all threads
 inline ThreadPool::~ThreadPool() {
-  stop_ = true;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);  // else a worker about to wait misses the notify
+    stop_ = true;
+  }
 
   condition_.notify_all();
 

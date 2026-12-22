@@ -75,24 +75,25 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 *   Updates [Lookaside](hashdb_internal.h#166-173) with a "deleted" marker (`next=1`).
 *   Eventually updates [Index](hashdb_internal.h#161-162) to size 0 to reclaim the slot.
 
-## Recovery Process
+## Durability and Recovery
 
-HashDB employs a two-stage recovery mechanism to ensure data consistency after a crash or unclean shutdown. This process is handled by `Gen::recovery()`.
+### What is on disk
+*   **Data**: every write and remove is a record in the data area, with a serial, phase and hash. This is sufficient to recover, the log and index only avoid having to read all of it.
+*   **Index**: written in parts, in cycles. After all parts have been written the header is advanced to the position as of the start of that cycle, so the index on disk always includes everything before the position in the header.
+*   **Log**: the index entries for data after the position in the header. There are two, selected by `index_serial`, as the entries for a cycle are needed till the header has been advanced past it.
 
-### 1. Log Recovery (`recover_log`)
-The system first attempts to recover from the [LogHeaderFooter](hashdb_internal.h#185-196) area.
-*   **Scanning**: It reads the committed log area looking for valid `LogHeaderFooter` frames that match the generation's current phase and write serials.
-*   **Replay**: For each valid [LogEntry](hashdb_internal.h#197-204) found, it calls `commit_log_entry()`.
-    *   **Removals**: If the entry indicates a deletion, the key is removed from the persistent [Index](hashdb_internal.h#161-162).
-    *   **Insertions**: New keys are added. This ensures that batch updates tracked in the log are reflected in the index.
+### Ordering
+1.  The index parts and data are synced before the header is written, and the header is synced before the log or data from before it is overwritten.
+2.  A log record is only written once the data for all of its entries has been synced.
+3.  There are several cycles in each pass over the data area, and a write waits if it would overwrite data from after the position in the header on disk.
+4.  `Flush` and `Sync` return after `fdatasync`. Concurrent callers share a write and a sync. If any write or sync fails no more are accepted until the database is reopened.
 
-### 2. Data Recovery (`recover_data`)
-After log recovery, the system scans the main data area to recover any writes that were appended to the log but not yet indexed or fully committed to the header.
-*   **Scanning**: It scans forward from the last known good `header->write_position`.
-*   **Validation**: Each [Data](hashdb_internal.h#210-226) chunk is validated using `check_data()` (verifying magic bytes, offsets, and consistency).
-*   **Serial Check**: It verifies that the `write_serial` matches the expected sequence.
-*   **Replay**: Valid data chunks are replayed using `commit_data()`, which adds them to the [Index](hashdb_internal.h#161-162) and removes them from the [LookasideCache](hashdb_internal.h#183).
-*   **Termination**: Recovery stops when it encounters invalid data, a mismatch in write serials, or unwritten space, effectively establishing the new valid tail of the log.
+### Recovery
+1.  **Log** (`recover_log`): entries are replayed from the records which match the header on disk and have a valid hash.
+2.  **Data** (`recover_data`): continuing from the last log record, data is indexed while each record has the next serial and a valid hash, following padding to the start of the next pass.
+3.  The index and header are written before the database is used. The serial skips ahead so that records which survived beyond a lost one are never mistaken for later data.
+
+Writes which were lost may have partly overwritten older data. After an unclean shutdown (`unverified` in the header) reads verify the hash until that data has been replaced.
 
 ## Performance Analysis
 
@@ -110,9 +111,8 @@ HashDB uses a Log-Structured Merge (LSM)-like append-only approach for the curre
 *   **Buffer Append**: **0 I/O** (in-memory memcpy to [WriteBuffer](gen.h#9-26)).
 *   **Log Flush (Async)**: Background sequential writes. Effectively **0 seek** latency for the writer.
 *   **Log Flush (Sync)**:
-    1.  Append Data: 1 sequential write.
-    2.  Append Log Metadata: 1 sequential write.
-    *   **Total**: **2 sequential writes** (often merged by OS I/O scheduler).
+    1.  Append Data: 1 sequential write, shared by concurrent writers.
+    2.  `fdatasync`.
 
 ### Recovery Performance
 Recovery cost is proportional to the amount of data written since the last successful sync/snapshot.

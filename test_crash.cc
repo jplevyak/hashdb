@@ -1,0 +1,377 @@
+// Simulated power loss.  Writes to disk are intercepted, and at a random one the power fails: a random selection of
+// the sectors written since the last sync are reverted.  Then the database is opened and must have
+//   - every write which was durable (unless since overwritten), and no remove which was durable undone
+//   - only values which were written, at most once, and none which were already found to be lost
+// This is repeated on the same database, with several databases in parallel.
+// Usage: test_crash [seconds [seed]]
+#include "gen.h"
+#include "hdb.h"
+#include "slice.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <random>
+#include <set>
+#include <string>
+
+using Mode = HashDB::SyncMode;
+using Hits = std::vector<HashDB::Extent>;
+
+// --- The disk
+
+struct DiskWrite {
+  int fd;
+  off_t offset;
+  std::vector<uint8_t> old;
+};
+static std::mutex disk_mutex;
+static std::vector<DiskWrite> unsynced;
+static long writes_left = -1;  // till power loss, < 0 for never
+static double lose = 0.5;      // probability that an unsynced sector is lost
+static std::mt19937_64 disk_rng;
+
+// Set once open, to check the order of writes.
+static off_t header_offset = -1, index_begin, index_end, log_begin[2];
+
+static void check_write_order(off_t offset) {
+  if (header_offset < 0) return;
+  for (auto &w : unsynced) {
+    const char *error = nullptr;
+    if (offset == header_offset && w.offset >= index_begin && w.offset < index_end)
+      error = "header written before the index was synced";
+    if ((offset == log_begin[0] || offset == log_begin[1]) && w.offset == header_offset)
+      error = "log reused before the header was synced";
+    if (error) {
+      fprintf(stderr, "CHECK: %s\n", error);
+      _exit(1);
+    }
+  }
+}
+
+static void power_loss() {
+  std::set<off_t> kept;  // a later write reached the disk
+  uint8_t *b = (uint8_t *)new_aligned(ATOMIC_WRITE_SIZE);
+  for (auto w = unsynced.rbegin(); w != unsynced.rend(); ++w)
+    for (size_t i = 0; i < w->old.size(); i += ATOMIC_WRITE_SIZE) {
+      off_t o = w->offset + i;
+      if (kept.count(o)) continue;
+      if (std::uniform_real_distribution<>(0, 1)(disk_rng) >= lose) {
+        kept.insert(o);
+        continue;
+      }
+      memcpy(b, &w->old[i], ATOMIC_WRITE_SIZE);
+      if (syscall(SYS_pwrite64, w->fd, b, ATOMIC_WRITE_SIZE, o) != ATOMIC_WRITE_SIZE) _exit(2);
+    }
+  _exit(0);
+}
+
+extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+  std::lock_guard<std::mutex> lock(disk_mutex);
+  if (writes_left >= 0 && count) {
+    check_write_order(offset);
+    void *old = new_aligned(count);
+    if (syscall(SYS_pread64, fd, old, count, offset) != (ssize_t)count) _exit(2);
+    unsynced.push_back({fd, offset, std::vector<uint8_t>((uint8_t *)old, (uint8_t *)old + count)});
+    delete_aligned(old);
+  }
+  ssize_t r = syscall(SYS_pwrite64, fd, buf, count, offset);
+  if (writes_left >= 0 && !writes_left--) power_loss();
+  return r;
+}
+
+// The lock prevents reads after the power has failed.
+static ssize_t disk_read(int fd, void *buf, size_t count, off_t offset) {
+  std::lock_guard<std::mutex> lock(disk_mutex);
+  return syscall(SYS_pread64, fd, buf, count, offset);
+}
+
+// Occasionally a read is interrupted for long enough for the data to be overwritten.
+static std::atomic<int> reads;
+static int slow_read_interval = 0;
+
+extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+  size_t first = 0;
+  if (slow_read_interval && count > ATOMIC_WRITE_SIZE && ++reads % slow_read_interval == 0) {
+    first = ATOMIC_WRITE_SIZE;
+    if (disk_read(fd, buf, first, offset) != (ssize_t)first) return -1;
+    usleep(reads % 7 * 10000);
+  }
+  ssize_t r = disk_read(fd, (char *)buf + first, count - first, offset + first);
+  return r < 0 ? r : r + first;
+}
+
+extern "C" int fdatasync(int) {
+  std::lock_guard<std::mutex> lock(disk_mutex);
+  unsynced.clear();
+  return 0;
+}
+
+// --- The model, shared by the processes
+
+enum KeyState { UNUSED, MAYBE, DURABLE, MAYBE_REMOVED, GONE };
+
+struct Shared {
+  static const int MAX = 400000;
+  std::atomic<int> nkeys;
+  std::atomic<uint64_t> total;  // bytes written to the database
+  long crashes, checked;
+  uint32_t length[MAX];
+  uint64_t position[MAX];
+  uint8_t state[MAX];
+};
+static Shared *shared;
+
+static uint64_t key_of(int k) { return (k + 1) * 0x9E3779B97F4A7C15ull; }
+
+static bool value_ok(int k, const HashDB::Extent &e) {
+  if (e.len != shared->length[k]) return false;
+  for (uint32_t i = 0; i < e.len; i++)
+    if (((uint8_t *)e.data)[i] != (uint8_t)(k * 31 + i * (k | 1))) return false;
+  return true;
+}
+
+struct Config {
+  uint64_t size, write_buffer_size;
+  int data_per_index, max_value;
+};
+static const Config configs[] = {
+    {8 << 20, 256 << 10, 1024, 16 << 10},  // log fills, one index part
+    {24 << 20, 256 << 10, 64, 3 << 10},    // several index parts
+    {12 << 20, 128 << 10, 2048, 120 << 10},  // large values, so that the log never fills
+    {2 << 20, 256 << 10, 1024, 8 << 10},   // few buffers in each pass
+};
+
+#define CHECK(_c, ...)                                 \
+  do {                                                 \
+    if (!(_c)) {                                       \
+      fprintf(stderr, "CHECK(%s) line %d: ", #_c, __LINE__); \
+      fprintf(stderr, __VA_ARGS__);                    \
+      fprintf(stderr, "\n");                           \
+      _exit(1);                                        \
+    }                                                  \
+  } while (0)
+
+static std::unique_ptr<HashDB> open_db(const Config &c) {
+  auto db = HashDB::create();
+  db->concurrency_ = 4;
+  db->write_buffer_size_ = c.write_buffer_size;
+  db->init_data_per_index_ = c.data_per_index;
+  db->sync_wait_msec_ = 5;
+  CHECK(!db->slice(".", c.size), "slice");
+  CHECK(!db->open(), "open");
+  return db;
+}
+
+// Operations are recorded when complete.  A durable operation makes durable all those completed before it started.
+static std::mutex done_mutex;
+static std::vector<std::pair<int, KeyState>> done;
+static size_t durable;
+
+static void complete(int k, KeyState s, bool is_durable, size_t before) {
+  std::lock_guard<std::mutex> lock(done_mutex);
+  done.push_back({k, s});
+  if (!is_durable) return;
+  shared->state[k] = s;
+  for (; durable < before; durable++) {
+    auto [kk, ss] = done[durable];
+    if (shared->state[kk] < ss) shared->state[kk] = ss;
+  }
+}
+
+// These vary by round: few syncs leave much to be lost, and with records of the same size those which survived a
+// power loss are at positions where later ones could be expected.
+static int sync_interval = 10;
+static bool same_size = false;
+
+static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
+  std::mt19937_64 rng(seed);
+  std::vector<int> mine;
+  for (int n = 0; n < ops; n++) {
+    size_t before;
+    {
+      std::lock_guard<std::mutex> lock(done_mutex);
+      before = done.size();
+    }
+    int m = rng() % (2 * sync_interval);
+    Mode mode = m == 0 ? Mode::Flush : m == 1 ? Mode::Sync : Mode::Async;
+    if (mine.size() && rng() % 4 == 0) {
+      size_t i = rng() % mine.size();
+      int k = mine[i];
+      mine.erase(mine.begin() + i);
+      Hits hits;
+      db->read(key_of(k), hits);
+      CHECK(hits.size() <= 1, "key %d has %zu values", k, hits.size());
+      if (hits.empty()) continue;  // overwritten
+      CHECK(value_ok(k, hits[0]), "key %d has the wrong value", k);
+      {
+        std::lock_guard<std::mutex> lock(done_mutex);
+        shared->state[k] = MAYBE_REMOVED;
+      }
+      CHECK(!db->remove(hits[0].data, mode), "remove");
+      db->free_chunk(hits[0].data);
+      hits.clear();
+      CHECK(db->read(key_of(k), hits) == 1, "read after remove of key %d", k);
+      shared->total += ATOMIC_WRITE_SIZE;
+      complete(k, GONE, mode != Mode::Async, before);
+    } else {
+      int k = shared->nkeys++;
+      if (k >= Shared::MAX) {
+        shared->nkeys = Shared::MAX;
+        return;
+      }
+      uint32_t len = same_size ? 100 : rng() % (rng() % 4 ? 1000 : c.max_value);
+      std::vector<uint8_t> v(len);
+      for (uint32_t i = 0; i < len; i++) v[i] = k * 31 + i * (k | 1);
+      shared->length[k] = len;
+      shared->position[k] = shared->total += size_to_length(length_to_size(len + 92));
+      shared->state[k] = MAYBE;
+      if (db->write(key_of(k), v.data(), len, mode)) {
+        CHECK(!((HDB *)db)->slice_[0]->gen_[0]->io_error_, "io error");
+        shared->state[k] = GONE;  // no space in the index
+        continue;
+      }
+      complete(k, DURABLE, mode != Mode::Async, before);
+      mine.push_back(k);
+    }
+  }
+}
+
+static void workload(const Config &c, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  disk_rng.seed(rng());
+  const double loss[] = {0, 0.05, 0.5, 0.95, 1};
+  lose = loss[rng() % 5];
+  sync_interval = rng() % 2 ? 10 : 100000;
+  same_size = rng() % 3 == 0;
+  // sometimes fail during recovery
+  long n = rng() % 4 ? rng() % 200 : rng() % 6;
+  {
+    std::lock_guard<std::mutex> lock(disk_mutex);
+    writes_left = n;
+  }
+  auto db = open_db(c);
+  {
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    std::lock_guard<std::mutex> lock(disk_mutex);
+    index_begin = g->index_offset_;
+    index_end = g->index_offset_ + g->index_size_;
+    for (int i = 0; i < 2; i++) log_begin[i] = g->log_offset_[i];
+    header_offset = g->header_offset_;
+  }
+  slow_read_interval = rng() % 2 ? 0 : 50;
+  std::vector<std::thread> threads;
+  int ops = 1 + rng() % 1500, nthreads = 1 + rng() % 4;
+  for (int i = 0; i < nthreads; i++) threads.emplace_back(work, db.get(), c, rng(), ops);
+  for (auto &t : threads) t.join();
+  CHECK(!db->close(), "close");
+  for (size_t before = done.size(); durable < before; durable++)
+    if (shared->state[done[durable].first] < done[durable].second)
+      shared->state[done[durable].first] = done[durable].second;
+  _exit(3);  // no power loss
+}
+
+static void verify(const Config &c, bool clean) {
+  auto db = open_db(c);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  // Padding, which is not counted, is less than the largest value for each pass.
+  uint64_t keep = g->data_size_ - g->data_size_ / 8 - 2 * c.max_value;
+  for (int k = 0; k < shared->nkeys && k < Shared::MAX; k++) {
+    uint8_t &s = shared->state[k];
+    if (s == UNUSED) continue;
+    Hits hits;
+    db->read(key_of(k), hits);
+    CHECK(hits.size() <= 1, "key %d has %zu values", k, hits.size());
+    if (hits.size()) {
+      CHECK(value_ok(k, hits[0]), "key %d has the wrong value", k);
+      CHECK(s != GONE, "key %d reappeared", k);
+      s = DURABLE;
+      db->free_chunk(hits[0].data);
+      shared->checked++;
+    } else {
+      CHECK(s != DURABLE || shared->total - shared->position[k] > keep, "key %d of %d lost, %lu bytes ago", k,
+            (int)shared->nkeys, shared->total - shared->position[k]);
+      s = GONE;
+    }
+  }
+  if (clean) CHECK(!db->close(), "close");
+  _exit(0);
+}
+
+static int run(void (*f)(const Config &, uint64_t), const Config &c, uint64_t arg) {
+  fflush(stdout);
+  pid_t pid = fork();
+  if (!pid) {
+    alarm(30);
+    f(c, arg);
+  }
+  int status = -1;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+static int run_database(const Config &c, uint64_t seed, double seconds) {
+  shared = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (shared == MAP_FAILED) return 1;
+  std::mt19937_64 rng(seed);
+  auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+  int rounds = 0;
+  while (std::chrono::steady_clock::now() < end && shared->nkeys < Shared::MAX / 2) {
+    uint64_t s = rng();
+    int r = run(workload, c, s);
+    if (r == 0) shared->crashes++;
+    if (r != 0 && r != 3) {
+      printf("FAIL: seed %lu round %d: workload %s %d\n", seed, rounds, r < 0 ? "signal" : "exit", abs(r));
+      return 1;
+    }
+    r = run([](const Config &c, uint64_t clean) { verify(c, clean); }, c, rng() % 2);
+    if (r) {
+      printf("FAIL: seed %lu round %d: verify after %s: %s %d\n", seed, rounds, r ? "crash or close" : "",
+             r < 0 ? "signal" : "exit", abs(r));
+      return 1;
+    }
+    rounds++;
+  }
+  printf("PASS: seed %lu: %d rounds, %ld power losses, %d keys, %ld values checked\n", seed, rounds, shared->crashes,
+         (int)shared->nkeys, shared->checked);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  double seconds = argc > 1 ? atof(argv[1]) : 10;
+  uint64_t seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : std::random_device{}() & ~7u;
+  const int databases = 8;
+  int failed = 0, status;
+  std::vector<std::string> dirs;
+  for (int i = 0; i < databases; i++) {
+    char dir[] = "test_crash.XXXXXX";
+    if (!mkdtemp(dir)) {
+      perror("mkdtemp");
+      return 1;
+    }
+    dirs.push_back(dir);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+      perror("fork");
+      return 1;
+    }
+    if (!pid) {
+      if (chdir(dir)) _exit(1);
+      int r = run_database(configs[i % 4], seed + i, seconds);
+      fflush(stdout);
+      _exit(r);
+    }
+  }
+  while (wait(&status) > 0) failed += status != 0;
+  for (auto &d : dirs) {
+    unlink((d + "/hashdb.data").c_str());
+    rmdir(d.c_str());
+  }
+  printf("%d databases, %d failed\n", databases, failed);
+  return failed != 0;
+}

@@ -4,6 +4,9 @@
 #include "hdb.h"
 #include <memory>
 
+// Combine the results of reads: 0 on a hit, 1 on a miss, -1 on an error.
+static inline int combine_read_results(int a, int b) { return (a < 0 || b < 0) ? -1 : (a && b); }
+
 class Slice {
  public:
   HDB *hdb_;

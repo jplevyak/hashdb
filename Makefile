@@ -19,7 +19,7 @@ ifndef PREFIX
 PREFIX=/usr/local
 endif
 
-.PHONY: all install
+.PHONY: all install test clean realclean
 
 OS_TYPE = $(shell uname -s | \
   awk '{ split($$1,a,"_"); printf("%s", a[1]);  }')
@@ -128,7 +128,7 @@ LIB_SRCS = hashdb.cc prime.cc slice.cc gen.cc
 LIB_CSRCS = blake3.c blake3_portable.c blake3_dispatch.c
 LIB_OBJS = $(LIB_SRCS:%.cc=%.o) $(LIB_CSRCS:%.c=%.o)
 
-TEST_LIB_SRCS = test.cc
+TEST_LIB_SRCS = test.cc test_regress.cc test_crash.cc
 TEST_LIB_OBJS = $(TEST_LIB_SRCS:%.cc=%.o)
 
 EXECUTABLE_FILES =
@@ -140,9 +140,13 @@ MANPAGES = lib$(MODULE).1
 ifeq ($(OS_TYPE),CYGWIN)
 EXECUTABLES = $(EXECUTABLE_FILES:%=%.exe)
 TEST_EXEC = test_$(MODULE).exe
+REGRESS_EXEC = test_regress.exe
+CRASH_EXEC = test_crash.exe
 else
 EXECUTABLES = $(EXECUTABLE_FILES)
 TEST_EXEC = test_$(MODULE)
+REGRESS_EXEC = test_regress
+CRASH_EXEC = test_crash
 endif
 
 ALL_SRCS = $(LIB_SRCS) $(LIB_SRCS) $(TEST_LIB_SRCS)
@@ -166,6 +170,12 @@ $(LIBRARY):  $(LIB_OBJS)
 $(TEST_EXEC): test.o $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) -DTEST_LIB=1 test.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
 
+$(REGRESS_EXEC): test_regress.o $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) test_regress.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
+
+$(CRASH_EXEC): test_crash.o $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) test_crash.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
+
 LICENSE.i: LICENSE
 	rm -f LICENSE.i
 	cat $< | sed s/\"/\\\\\"/g | sed s/\^/\"/g | sed s/$$/\\\\n\"/g | sed 's/%/%%/g' > $@
@@ -174,11 +184,13 @@ COPYRIGHT.i: LICENSE
 	rm -f COPYRIGHT.i
 	head -1 LICENSE | sed s/\"/\\\\\"/g | sed s/\^/\"/g | sed s/$$/\\\\n\"/g > $@
 
-test: $(TEST_EXEC)
+test: $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
 	./$(TEST_EXEC)
+	./$(REGRESS_EXEC)
+	./$(CRASH_EXEC)
 
 clean:
-	\rm -f *.o *.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC)
+	\rm -f *.o *.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
 
 realclean: clean
 	\rm -f *.a *.orig *.rej svn-commit.tmp

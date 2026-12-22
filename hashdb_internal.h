@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
@@ -17,7 +18,7 @@
 #define DATA_MAGIC 0x46789DEF78329ADCull
 #define LOG_MAGIC 0xA987FE543210FEEFull
 #define BAD_DATA ((void *)(uintptr_t)-1)
-#define HDB_MAJOR_VERSION 0
+#define HDB_MAJOR_VERSION 1  // on-disk format, bump on incompatible changes
 #define HDB_MINOR_VERSION 1
 // ATOMIC_WRITE_SIZE is the max atomic write size (conservatively for different hardware types)
 #define ATOMIC_WRITE_SIZE 512
@@ -37,6 +38,8 @@
 #define SYNC_PERIOD 5                  // seconds
 #define INDEX_BYTES_PER_PART (ATOMIC_WRITE_SIZE * 1024)
 #define LOG_BUFFERS 2
+#define INDEX_SYNCS_PER_PASS 4             // times the index is written for each pass over the data
+#define RECOVERY_SERIAL_SKIP (1ull << 32)  // more than the records which could have been in flight
 
 #define LOG_HEADER_SIZE (sizeof(LogHeader))
 
@@ -80,40 +83,7 @@ struct Data;
 struct LogHeader;
 struct LogEntry;
 
-// Templates and Helper Functions
-template <class K, class HF>
-class NBlockHash {
- public:
-  std::vector<K> v_;
-  uint32_t n_;
-  void resize(uint32_t N) {
-    n_ = N;
-    v_.resize(n_ * 4);
-  }
-  void clear() { v_.clear(); }
-  int count() { return 0; }
-  void put(K l) {
-    uint32_t h = HF::hash(l);
-    K *p = &v_[(h % n_) * 4];
-    for (int i = 0; i < 4; i++) {
-      if (!p[i]) {
-        p[i] = l;
-        return;
-      }
-    }
-  }
-  int del(K l) {
-    uint32_t h = HF::hash(l);
-    K *p = &v_[(h % n_) * 4];
-    for (int i = 0; i < 4; i++) {
-      if (HF::equal(p[i], l)) {
-        p[i] = K(0);
-        return 1;
-      }
-    }
-    return 0;
-  }
-};
+// Helper Functions
 
 static inline void *new_aligned(size_t s) {
   void *p = nullptr;
@@ -133,13 +103,14 @@ static inline uint32_t length_to_size(uint64_t l) {
   uint64_t b = ATOMIC_WRITE_SIZE;
   uint32_t m = 0;
   while (1) {
-    if (l < 256 * b) return (m << 8) + ROUND_DIV(l, b);
+    // the count must fit in 8 bits after rounding up
+    if (l <= 255 * b) return (m << 8) + ROUND_DIV(l, b);
     b <<= 4;
     m++;
   }
 }
 
-static inline uint64_t size_to_length(uint64_t s) { return (s & 255) * ((1 << ((s >> 8) * 4)) * ATOMIC_WRITE_SIZE); }
+static inline uint64_t size_to_length(uint64_t s) { return (s & 255) * (ATOMIC_WRITE_SIZE * (1ull << ((s >> 8) * 4))); }
 
 // Structures
 
@@ -155,6 +126,11 @@ struct Header {
   uint32_t data_per_index_;
   uint64_t size_;
   uint32_t generations_;
+  uint32_t clean_;  // closed, nothing was written since
+  // After a crash, data may have been partly overwritten by writes which were then lost, including at the start of
+  // the data area if these had wrapped.  Reads of such data verify the hash: 2 is for all data, 1 for data from
+  // the previous pass.  Decremented on starting a pass.
+  uint32_t unverified_;
 };
 
 struct Index {
@@ -170,24 +146,41 @@ struct Index {
   operator bool() { return !!(*(uint64_t *)this); }
 };
 
-struct Lookaside {
-  uint64_t key_;
-  Index index_;
-  // normally index.next is 0, however, for deleted elements, next == 1
-  Lookaside(int zero = 0) { memset((void *)this, 0, sizeof(*this)); }
-  operator bool() { return index_.size_ != 0; }
-};
-
-class LookasideHashFns {
+// Index entries for writes and removes which have not yet been committed to the index.
+// Never drops an entry: commit_data() treats a missing entry as "removed before commit".
+// Normally next_ is 0, however, for removes, next_ == 1.
+class LookasideCache {
  public:
-  static uint32_t hash(Lookaside a) { return ((uint32_t)(a.key_ >> 32) ^ ((uint32_t)a.key_)); }
-  static int equal(Lookaside a, Lookaside b) {
-    return a.key_ == b.key_ && a.index_.offset_ == b.index_.offset_ &&  // size will mismatch on removes
-           a.index_.next_ == b.index_.next_ && a.index_.phase_ == b.index_.phase_;
+  void put(uint64_t key, const Index &i) { map_[key].push_back(i); }
+  // The size is not compared as it will mismatch on removes.
+  int del(uint64_t key, const Index &i) {
+    auto it = map_.find(key);
+    if (it == map_.end()) return 0;
+    auto &v = it->second;
+    for (auto e = v.begin(); e != v.end(); ++e) {
+      if (e->offset_ == i.offset_ && e->next_ == i.next_ && e->phase_ == i.phase_) {
+        v.erase(e);
+        if (v.empty()) map_.erase(it);
+        return 1;
+      }
+    }
+    return 0;
   }
-};
+  // Entries for the key, oldest first, or nullptr.
+  const std::vector<Index> *find(uint64_t key) const {
+    auto it = map_.find(key);
+    return it == map_.end() ? nullptr : &it->second;
+  }
+  int count() const {
+    int n = 0;
+    for (const auto &e : map_) n += e.second.size();
+    return n;
+  }
+  void clear() { map_.clear(); }
 
-typedef NBlockHash<Lookaside, LookasideHashFns> LookasideCache;
+ private:
+  std::unordered_map<uint64_t, std::vector<Index>> map_;
+};
 
 struct LogHeader {
   uint64_t magic_;
@@ -202,13 +195,17 @@ struct LogHeader {
   uint8_t hash_[32];
 };
 
+int log_entry_size(uint64_t nkeys);
+
 struct LogEntry {
   uint32_t reserved_;
   uint32_t nkeys_;
-  int size() { return sizeof(LogEntry) + sizeof(Index) + sizeof(uint64_t) * nkeys_; }
+  int size() { return log_entry_size(nkeys_); }
   Index *index() { return (Index *)(((char *)this) + sizeof(LogEntry)); }
   uint64_t *keys() { return (uint64_t *)(((char *)this) + sizeof(LogEntry) + sizeof(Index)); }
 };
+
+inline int log_entry_size(uint64_t nkeys) { return sizeof(LogEntry) + sizeof(Index) + sizeof(uint64_t) * nkeys; }
 
 struct KeyChain {
   uint64_t key_;
