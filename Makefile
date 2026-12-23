@@ -1,6 +1,10 @@
 MODULE=hashdb
+# debug symbols
 DEBUG=1
-#OPTIMIZE=1
+# -O3, disable with "make OPTIMIZE="
+OPTIMIZE=1
+# use all the features of this CPU, the library may not run on others
+#NATIVE=1
 #PROFILE=1
 #USE_GC=1
 #LEAK_DETECT=1
@@ -106,7 +110,10 @@ COMMON_FLAGS += -g -DDEBUG=1
 endif
 # optimized flags
 ifdef OPTIMIZE
-COMMON_FLAGS += -O3 -march=native
+COMMON_FLAGS += -O3
+endif
+ifdef NATIVE
+COMMON_FLAGS += -march=native
 endif
 ifdef PROFILE
 COMMON_FLAGS += -pg
@@ -160,6 +167,9 @@ version:
 
 version.o: version.cc
 	$(CXX) $(CXXFLAGS) $(VERSIONCFLAGS) -c version.cc
+
+# rebuild if the flags may have changed
+$(LIB_OBJS) $(TEST_LIB_OBJS): Makefile
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
