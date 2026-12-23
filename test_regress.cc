@@ -464,6 +464,32 @@ static void read_before_overwrite() {
   CHECK(has(db.get(), 2, "two") && has(db.get(), 1000, big));
 }
 
+// Hashes are set when the buffer is written, and checked for what is read from disk.
+static void hashes() {
+  auto db = open_db(1024, HashDB::HDB_CHECK_HASH);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  std::string v(20000, 'h');
+  hold_offset = g->data_offset_;
+  std::thread writer([&] { CHECK(!put(db.get(), 1, v) && !put(db.get(), 2, v, Mode::Flush)); });
+  while (!held) usleep(100);
+  CHECK(has(db.get(), 1, v) && has(db.get(), 2, v));  // from the buffer being written
+  CHECK(!put(db.get(), 3, v) && has(db.get(), 3, v));  // from the other
+  hold_offset = -1;
+  writer.join();
+  Hits hits;
+  CHECK(!db->read(3, hits) && hits.size() == 1 && !db->remove(hits[0].data, Mode::Flush));
+  db->free_chunk(hits[0].data);
+  CHECK(has(db.get(), 1, v) && has(db.get(), 2, v) && get(db.get(), 3) == 1);  // from disk
+  off_t start = g->data_offset_;
+  CHECK(!db->close());
+  // every record on disk has a valid hash, and a changed value is detected
+  int fd = open("s0/hashdb.data", O_RDWR);
+  CHECK(fd >= 0 && pwrite(fd, "x", 1, start + 10000) == 1 && !fsync(fd));
+  ::close(fd);
+  db = open_db(1024, HashDB::HDB_CHECK_HASH);
+  CHECK(get(db.get(), 1) == -1 && has(db.get(), 2, v) && get(db.get(), 3) == 1);
+}
+
 static void default_size() {
   CHECK(!put(open_db().get(), 3, "three", Mode::Flush));  // destroyed without close()
   auto db = HashDB::create();
@@ -769,7 +795,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),
     T(overwritten_during_read), T(smaller_size), T(reinitialize), T(reinitialize_concurrently),
     T(sector_sizes),      T(partly_filled_block), T(odd_buffer_size),
-    T(read_before_overwrite),
+    T(read_before_overwrite), T(hashes),
 #undef T
 };
 

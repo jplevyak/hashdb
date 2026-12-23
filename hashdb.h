@@ -97,7 +97,7 @@ class HashDB {
   int concurrency_ = 100;                     // * of slices
   int sync_wait_msec_ = 50;
   bool chain_collisions_ = false;  // for write-only only
-  bool check_hash_ = false;       // Verify blake3 hash on read
+  bool check_hash_ = false;       // Verify blake3 hash on read from disk
   bool read_only_ = false;        // Read only mode
   std::unique_ptr<ThreadPool> thread_pool_;
 

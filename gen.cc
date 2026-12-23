@@ -385,6 +385,15 @@ static bool verify_data_hash(Data *d) {
   return !memcmp(hash, d->hash_, BLAKE3_OUT_LEN);
 }
 
+// Set the hashes of the records in a buffer.
+static void hash_buffer(uint8_t *start, uint8_t *end) {
+  for (uint8_t *b = start; b < end;) {
+    Data *d = (Data *)b;
+    if (!d->padding_) hash_data(d, d->hash_);
+    b += size_to_length(d->size_);
+  }
+}
+
 static void hash_log(LogHeader *h, uint8_t *hash) {
   blake3_hasher hasher;
   blake3_hasher_init(&hasher);
@@ -919,6 +928,11 @@ void Gen::write_buffer(int force_wrap) {
     n.offset_ = data_offset_ + header_->write_position_;
     n.phase_ = header_->phase_;
   }
+  // Without the lock, so that others can fill the next buffer.  This one is not changed by anything else while
+  // writing_ is set, and readers do not use the hashes.  The previous one may still be being written.
+  mutex_.unlock();
+  hash_buffer(w.start_, w.cur_);
+  mutex_.lock();
   while (p.writing_ && p.sequence_ < w.sequence_) wait();  // written and committed in order
   // Recovery starts from the header on disk, so the data from there on must not be overwritten.  That header is up
   // to two cycles behind, so complete several cycles in each pass over the data area.
@@ -1409,8 +1423,6 @@ int Gen::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn
   d->size_ = size;
   if (hdb()->chain_collisions_) chain_keys_for_write(d);  // before the hash, which covers the chain
 
-  hash_data(d, d->hash_);
-
   Index index(d->offset_, KEY2TAG(*key), d->size_, 0, d->phase_);
   b->cur_ += l;
   insert_log(key, nkeys, &index);
@@ -1455,8 +1467,6 @@ int Gen::write_remove(uint64_t *key, int nkeys, Index *i) {
   d->length_ = sizeof(Index);
   d->size_ = size;
 
-  hash_data(d, d->hash_);
-
   b->cur_ += l;
   return 0;
 }
@@ -1483,12 +1493,19 @@ Data *Gen::read_data(Index *i) {
   uint64_t o = data_offset_ + ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
   // Read entire blocks.
   uint64_t start = ROUND_DOWN(o, block_size()), bytes = ROUND_TO(o + l, block_size()) - start;
-  uint64_t total = 0;
+  uint64_t total = total_;
   void *buf = new_aligned(bytes);
+  Data *d = (Data *)buf;
+  bool unverified = header_->unverified_ > (i->phase_ == committed_phase_ ? 1 : 0);
+  bool hash_ok = true;
   for (int x = 0; x < WRITE_BUFFERS; x++) {
     if (wbuf_[x].phase_ != i->phase_) continue;  // it will overwrite this data, which is still on disk
     if (wbuf_[x].offset_ <= o && o + l <= wbuf_[x].offset_ + (wbuf_[x].cur_ - wbuf_[x].start_)) {
-      memcpy(buf, wbuf_[x].start_ + (o - wbuf_[x].offset_), l);
+      // Has not been read from disk so there is no need to check the hash, which might be being set.
+      uint8_t *b = wbuf_[x].start_ + (o - wbuf_[x].offset_);
+      memcpy(buf, b, offsetof(Data, hash_));
+      memset(d->hash_, 0, sizeof(d->hash_));
+      memcpy((void *)d->chain_, b + offsetof(Data, chain_), l - offsetof(Data, chain_));
       goto Lfound;
     }
   }
@@ -1497,7 +1514,6 @@ Data *Gen::read_data(Index *i) {
       hdb()->warn("state index entry, slice %d generation %d offset %lld", slice_->islice_, igen_, o);
     goto Lreturn;
   }
-  total = total_;
   mutex_.unlock();
   if (pread(slice_->fd_, buf, bytes, (off_t)start) != (ssize_t)bytes) {
     delete_aligned(buf);
@@ -1505,18 +1521,13 @@ Data *Gen::read_data(Index *i) {
     return (Data *)BAD_DATA;
   }
   if (o != start) memmove(buf, (char *)buf + (o - start), l);  // the caller frees the address of the record
+  if (hdb()->check_hash_ || unverified) hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
   mutex_.lock();
   // The data was intact when the read started, and after an entire pass the position would be valid again.
   if (verify_offset(this, i) || is_overwritten(this, i) || total_ - total >= data_size_) goto Lreturn;
-Lfound: {
-  Data *d = (Data *)buf;
+Lfound:
   if (d->remove_) goto Lreturn;
-  bool unverified = header_->unverified_ > (i->phase_ == committed_phase_ ? 1 : 0);
   if (check_data(d, o, l, i->offset_, unverified)) goto Lreturn;  // errors are expected if unverified
-
-  bool hash_ok = true;
-  if (hdb()->check_hash_ || unverified)
-    hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
   if (!hash_ok && unverified) goto Lreturn;  // overwritten before a crash
   if (!hash_ok) {
     hdb()->err("hash mismatch reading data at offset %llu slice %d gen %d", o, slice_->islice_, igen_);
@@ -1526,7 +1537,6 @@ Lfound: {
   if (!SLICE_INDEX_MISMATCH_RESULT)  // fixup slice number
     d->slice_ = slice_->islice_;
   return d;
-}
 Lreturn_error:
   delete_aligned(buf);
   return (Data *)BAD_DATA;
