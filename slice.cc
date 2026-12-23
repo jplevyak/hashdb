@@ -85,6 +85,7 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
   if (!is_raw_) {
     if ((stat_buf.st_mode & S_IFMT) != S_IFREG) fail("bad file type '%s'", pathname_);
     size_ = stat_buf.st_size;
+    file_size_ = size_;
   } else {
 #ifdef linux
     if (::ioctl(fd_, BLKSSZGET, &block_size_)) fail("unable to get block size '%s'", pathname_);
@@ -102,9 +103,11 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
     }
 #endif
   }
-  if (layout_size_ && layout_size_ != HASHDB_SLICE_SIZE_MAX && size_ != layout_size_) {
-    if (is_file_ || is_dir_) {
-      if (ftruncate(fd_, layout_size_) < 0) fail("unable to truncate '%s'", pathname_);
+  if (layout_size_ && layout_size_ != HASHDB_SLICE_SIZE_MAX) {
+    // Only ever extend a file, it may have a larger database.
+    if (!is_raw_ && size_ < layout_size_) {
+      if (ftruncate(fd_, layout_size_) < 0) fail("unable to extend '%s'", pathname_);
+      file_size_ = layout_size_;
     }
     size_ = layout_size_;
   }

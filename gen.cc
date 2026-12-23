@@ -130,6 +130,11 @@ void Gen::alloc_header() {
   memset(sync_header_, 0, SAFE_BLOCK_SIZE);
 }
 
+void Gen::set_header_offset() {
+  header_offset_ = size_ * igen_;
+  if (slice_->is_raw_) header_offset_ += SAFE_BLOCK_SIZE;  // don't overwrite MBR
+}
+
 int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
   if (!asize) {
     uint64_t tmp = slice_->size_;
@@ -139,15 +144,11 @@ int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
     asize = tmp;
   }
   size_ = asize;
+  set_header_offset();
   if (size_ < 2 * SAFE_BLOCK_SIZE || !data_per_index) {
     hdb()->err("invalid size for gen %d '%s'", igen_, slice_->pathname_);
     return -1;
   }
-  if (slice_->is_raw_)  // don't overwrite MBR
-    header_offset_ = SAFE_BLOCK_SIZE;
-  else
-    header_offset_ = 0;
-  header_offset_ += size_ * igen_;
   // compute buckets
   uint64_t s = size_;
   s -= SAFE_BLOCK_SIZE;  // header
@@ -182,7 +183,13 @@ int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
 }
 
 int Gen::init_header() {
-  if (compute_sizes(0, hdb()->init_data_per_index_)) return -1;
+  uint64_t serial = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  uint32_t data_per_index = hdb()->init_data_per_index_;
+  if (opened_) {  // keep the layout, and never go back to earlier serials
+    data_per_index = header_->data_per_index_;
+    serial = std::max<uint64_t>(serial, header_->write_serial_ + RECOVERY_SERIAL_SKIP);
+  } else if (compute_sizes(0, data_per_index))
+    return -1;
   // setup header
   alloc_header();
   header_->magic_ = HDB_MAGIC;
@@ -191,9 +198,9 @@ int Gen::init_header() {
   header_->write_position_ = 0;
   header_->index_serial_ = (int32_t)time(NULL);
   // semi-monotonic, semi-random for fast clearing
-  header_->write_serial_ = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  header_->write_serial_ = serial;
   header_->phase_ = 0;
-  header_->data_per_index_ = hdb()->init_data_per_index_;
+  header_->data_per_index_ = data_per_index;
   header_->size_ = size_;
   header_->generations_ = slice_->gen_.size();
   memcpy(sync_header_, header_, SAFE_BLOCK_SIZE);
@@ -284,7 +291,7 @@ void Gen::alloc_index() {
 }
 
 void Gen::init_index() {
-  alloc_index();
+  if (!opened_) alloc_index();  // otherwise it may be in use, and is the same size
   memset(raw_index_, 0, index_size_);
   memset(index_dirty_marks_, 1, index_parts_);
   for (int s = 0; s < sectors(); s++) {
@@ -309,10 +316,58 @@ int Gen::_init() {
 }
 
 int Gen::init() {
-  mutex_.lock();
-  int r = _init();
-  mutex_.unlock();
+  std::lock_guard<std::mutex> lock(mutex_);
+  return opened_ ? reinit() : _init();
+}
+
+// Discard everything, including what has not been written yet, while other threads may be using the database.
+int Gen::reinit() {
+  if (hdb()->read_only_) return -1;
+  auto busy = [&] {
+    for (auto &b : wbuf_)
+      if (b.writing_) return true;
+    for (auto &b : lbuf_)
+      if (b.writing_) return true;
+    return fsyncing_ || syncing_ || log_writing_;
+  };
+  while (busy()) wait();
+  // The lock is released while writing the index, make writers wait.
+  for (auto &b : wbuf_) b.writing_ = 1;
+  for (auto &b : lbuf_) b.writing_ = 1;
+  io_error_ = false;
+  init_header();
+  init_index();
+  init_committed();
+  lookaside_.clear();
+  pending_inserts_.clear();
+  total_ += data_size_;  // reads in progress are of data which is gone
+  committed_total_ = total_;
+  reset_buffers();
+  int r = checkpoint();
+  for (auto &b : wbuf_) b.writing_ = 0;
+  for (auto &b : lbuf_) b.writing_ = 0;
+  write_condition_.notify_all();
   return r;
+}
+
+// Start with empty buffers at the position in the header.
+void Gen::reset_buffers() {
+  const uint64_t none = std::numeric_limits<uint64_t>::max();  // short circuit test in Gen::read_data
+  for (auto &b : lbuf_) {
+    b.offset_ = none;
+    b.cur_ = b.start_ + sizeof(LogHeader);
+    b.committed_write_serial_ = 0;
+  }
+  cur_log_ = 0;
+  log_position_ = 0;
+  for (auto &b : wbuf_) {
+    b.offset_ = b.next_offset_ = none;
+    b.cur_ = b.start_;
+    b.next_phase_ = 0;
+  }
+  cur_write_ = 0;
+  wbuf_[cur_write_].offset_ = data_offset_ + header_->write_position_;
+  wbuf_[cur_write_].phase_ = header_->phase_;
 }
 
 static void hash_data(Data *d, uint8_t *hash) {
@@ -453,7 +508,8 @@ int Gen::load_index() {
 int Gen::open() {
   mutex_.lock();
   io_error_ = false;
-  if (compute_sizes(0, hdb()->init_data_per_index_)) goto Lerror;
+  size_ = ROUND_DOWN_SAFE_BLOCK_SIZE(slice_->size_ / slice_->gen_.size());
+  set_header_offset();
   // Never initialize on a read error: that would destroy a valid database.
   if (load_header() < 0) {
     hdb()->err("unable to read header for gen %d '%s'", igen_, slice_->pathname_);
@@ -467,29 +523,23 @@ int Gen::open() {
                  slice_->pathname_);
       goto Lerror;
     }
-  } else {  // normal load path
+  } else {  // normal load path, with the size and layout the database was created with
+    if (slice_->file_size_ && header_offset_ + header_->size_ > slice_->file_size_) {
+      hdb()->err("file is smaller than the database for gen %d '%s'", igen_, slice_->pathname_);
+      goto Lerror;
+    }
     if (compute_sizes(header_->size_, header_->data_per_index_)) goto Lerror;
     if (load_index()) goto Lerror;
   }
-  for (int i = 0; i < LOG_BUFFERS; i++) {
-    lbuf_[i].offset_ = std::numeric_limits<unsigned long long>::max();
-    lbuf_[i].start_ = lbuf_[i].cur_ = (uint8_t *)new_aligned(log_buffer_size_);
-    lbuf_[i].end_ = lbuf_[i].start_ + log_buffer_size_;
-    lbuf_[i].cur_ += sizeof(LogHeader);
+  for (auto &b : lbuf_) {
+    b.start_ = (uint8_t *)new_aligned(log_buffer_size_);
+    b.end_ = b.start_ + log_buffer_size_;
   }
-  cur_log_ = 0;
-  log_position_ = 0;
-  for (int i = 0; i < WRITE_BUFFERS; i++) {
-    wbuf_[i].offset_ = std::numeric_limits<unsigned long long>::max();  // short circuit test in Gen::read_data
-    size_t sz = hdb()->write_buffer_size_;
-    wbuf_[i].start_ = wbuf_[i].cur_ = (uint8_t *)new_aligned(sz);
-    wbuf_[i].end_ = wbuf_[i].start_ + sz;
-    wbuf_[i].next_offset_ = std::numeric_limits<unsigned long long>::max();
-    wbuf_[i].next_phase_ = 0;
+  for (auto &b : wbuf_) {
+    b.start_ = (uint8_t *)new_aligned(hdb()->write_buffer_size_);
+    b.end_ = b.start_ + hdb()->write_buffer_size_;
   }
-  cur_write_ = 0;
-  wbuf_[cur_write_].offset_ = data_offset_ + header_->write_position_;
-  wbuf_[cur_write_].phase_ = header_->phase_;
+  reset_buffers();
   total_ = committed_total_ = 0;
   // Writes which were lost in a crash may have been followed by others which were not.  Skip serials so
   // that a later recovery can not continue from new data into these.

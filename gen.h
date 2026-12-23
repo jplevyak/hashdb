@@ -129,6 +129,9 @@ class Gen {
   void free();
   void periodic_sync();
   int _init();
+  int reinit();
+  void reset_buffers();
+  void set_header_offset();
 
   int read(uint64_t key, std::vector<HashDB::Extent> &hit);
   int next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit);

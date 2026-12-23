@@ -95,6 +95,17 @@ struct Doer {
 };
 
 int HDB::foreach_slice(void *(*pfn)(Doer *)) {
+  if (!thread_pool_) {  // before open()
+    int r = 0;
+    SafeLatch unused(slice_.size());
+    for (const auto &s : slice_) {
+      Doer d;
+      d.init(s.get(), &unused);
+      pfn(&d);
+      r |= d.res;
+    }
+    return r;
+  }
   SafeLatch latch(slice_.size());
   std::vector<Doer> doer(slice_.size());
   int res = 0;

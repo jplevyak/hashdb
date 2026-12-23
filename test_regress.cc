@@ -490,6 +490,101 @@ static void overwritten_during_read() {
   }
 }
 
+// Opening with a smaller size truncated the database.
+static void smaller_size() {
+  std::string v(200000, 's');
+  auto db = open_db();
+  for (int i = 0; i < 400; i++) CHECK(!put(db.get(), i, v));  // 80MB
+  CHECK(!db->close());
+  for (uint64_t size : {SIZE / 2, (uint64_t)1 << 20, (uint64_t)4096, SIZE}) {
+    db = HashDB::create();
+    CHECK(!db->slice("s0", size) && !db->open());
+    for (int i = 0; i < 400; i++) CHECK(has(db.get(), i, v));
+    CHECK(!put(db.get(), 1000 + size, "added", Mode::Flush) && has(db.get(), 1000 + size, "added"));
+    CHECK(!db->close());
+    struct stat st;
+    CHECK(!stat("s0/hashdb.data", &st) && (uint64_t)st.st_size == SIZE);
+  }
+  // If it has been truncated by something else then do not use it.
+  CHECK(!truncate("s0/hashdb.data", SIZE / 2));
+  db = HashDB::create();
+  CHECK(!db->slice("s0") && db->open());
+}
+
+// reinitialize() crashed before open(), and after it continued with the old buffers.
+static void reinitialize() {
+  std::string v(100000, 'r');
+  auto db = open_db(1024);
+  for (int i = 0; i < 1100; i++) CHECK(!put(db.get(), i, v));  // wraps
+  CHECK(!put(db.get(), 5000, "flushed", Mode::Flush) && !put(db.get(), 5001, "pending"));
+  for (int pass = 0; pass < 3; pass++) {
+    CHECK(!db->reinitialize());
+    for (int i = 0; i < 1100; i++) CHECK(get(db.get(), i) == 1);
+    for (int i = 5000; i < 5010; i++) CHECK(get(db.get(), i) == 1);
+    CHECK(!put(db.get(), 5002 + pass, "new", Mode::Flush) && has(db.get(), 5002 + pass, "new"));
+  }
+  CHECK(!db->close());
+  auto check = [&] {
+    for (int i = 0; i < 1100; i++) CHECK(get(db.get(), i) == 1);
+    for (int i = 5000; i < 5004; i++) CHECK(get(db.get(), i) == 1);
+    CHECK(has(db.get(), 5004, "new"));
+  };
+  db = open_db();  // with another data_per_index, the layout is kept
+  check();
+  CHECK(!db->reinitialize() && !put(db.get(), 5004, "new") && !db->close());
+  db = open_db();
+  check();
+  CHECK(!db->close());
+  crash_after([] {
+    auto db = open_db();
+    CHECK(!put(db.get(), 1, "old", Mode::Flush) && !db->reinitialize());
+    CHECK(!put(db.get(), 5004, "new", Mode::Flush));
+    db.release();
+  });
+  db = open_db();
+  check();
+  CHECK(!db->close());
+  db = open_db(0, HashDB::HDB_READ_ONLY);
+  CHECK(db->reinitialize());
+  check();
+  CHECK(!db->close());
+  db = HashDB::create();
+  CHECK(!db->slice("s0", SIZE) && !db->reinitialize() && !db->open());
+  CHECK(get(db.get(), 5004) == 1);
+}
+
+static void reinitialize_concurrently() {
+  auto db = HashDB::create();
+  db->write_buffer_size_ = 256 << 10;
+  db->init_data_per_index_ = 512;
+  CHECK(!db->slice(".", 8 << 20) && !db->open());
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      for (uint64_t i = 0; !stop; i++) {
+        uint64_t k = (i << 8 | t) * 0x9E3779B97F4A7C15ull;
+        std::string v(rng() % 5000, 'a' + k % 26), r;
+        int mode = rng() % 50;
+        if (put(db.get(), k, v, mode == 0 ? Mode::Flush : mode == 1 ? Mode::Sync : Mode::Async)) continue;  // full
+        int res = get(db.get(), k, &r);
+        CHECK(res == 1 || (res == 0 && r == v));
+      }
+    });
+  for (int i = 0; i < 50; i++) {
+    usleep(10000);
+    CHECK(!db->reinitialize());
+  }
+  stop = true;
+  for (auto &t : threads) t.join();
+  CHECK(!put(db.get(), 1, "before") && !db->reinitialize() && get(db.get(), 1) == 1);
+  CHECK(!put(db.get(), 2, "after") && !db->close());
+  db = HashDB::create();
+  CHECK(!db->slice(".") && !db->open());
+  CHECK(get(db.get(), 1) == 1 && has(db.get(), 2, "after"));
+}
+
 // Waiting for writes in the thread pool which was to do them.  Also close() completes outstanding operations.
 static void many_sync_callbacks() {
   auto db = HashDB::create();
@@ -529,7 +624,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(open_close),        T(periodic_sync),  T(data_per_index), T(slice_size),  T(return_codes), T(default_size),
     T(close_saves_index), T(chained),        T(write_error),   T(header_read_error),
     T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),
-    T(overwritten_during_read),
+    T(overwritten_during_read), T(smaller_size), T(reinitialize), T(reinitialize_concurrently),
 #undef T
 };
 

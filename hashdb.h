@@ -39,10 +39,14 @@ class HashDB {
   // Specify a contiguous part of the database, may be a raw disk, directory or file.
   // The "size" is the size that will be used or allocated, and -1
   //   for file/dir or raw means use the existing or max size respectively.
+  // An existing database keeps the size it was created with, and files are extended but never truncated.
   // If "init" is true, the slice will be initialized.
   int slice(const char *pathname, uint64_t size = HASHDB_SLICE_SIZE_MAX, bool init = false);
 
-  int reinitialize();           // Reinitialize all slices (clear data).
+  // Reinitialize all slices (clear data), either before or after open().  May be used concurrently with other
+  // operations: writes which have not returned may or may not be cleared.  Data read before must not be
+  // passed to remove() or next() afterward.  Returns 0 on success, -1 on an error or if read only.
+  int reinitialize();
   static const int HDB_READ_ONLY = 0x01;
   static const int HDB_CHECK_HASH = 0x02;
   int open(int options = 0);  // Open all slices.
