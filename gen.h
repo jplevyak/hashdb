@@ -82,6 +82,7 @@ class Gen {
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
   HDB *hdb();
+  uint64_t block_size() { return slice_->block_size_; }
   int sectors() { return (buckets_ + (BUCKETS_PER_SECTOR - 1)) / BUCKETS_PER_SECTOR; }
   int log_phase() { return header_->index_serial_ & 1; }
 

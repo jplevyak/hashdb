@@ -1,5 +1,6 @@
 // Regression tests.  Each test runs in its own process and temporary directory, all in parallel, so that
-// crashes and hangs are reported as failures.  Usage: test_regress [test name]...
+// crashes and hangs are reported as failures.  All are run as is, and again on an emulated drive with 4KB sectors.
+// Usage: test_regress [test name]...
 #include "gen.h"
 #include "hdb.h"
 #include "slice.h"
@@ -12,7 +13,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <map>
 #include <random>
 #include <string>
@@ -36,10 +39,36 @@ static std::function<void()> during_read;
 static std::atomic<off_t> hold_offset{-1};
 static std::atomic<int> held{0};
 
+// Emulate a drive with 4KB sectors: report the alignment it needs, and fail I/O without it.
+static uint64_t sector = 0;  // 0 is that of the actual drive
+
+static bool misaligned(const void *buf, size_t count, off_t offset) {
+  return sector && (((uintptr_t)buf | count | offset) & (sector - 1));
+}
+
+extern "C" int statx(int fd, const char *path, int flags, unsigned mask, struct statx *st) noexcept {
+  int r = syscall(SYS_statx, fd, path, flags, mask, st);
+#ifdef STATX_DIOALIGN
+  if (!r && sector && (mask & STATX_DIOALIGN)) {
+    // the actual drive may need more
+    if (st->stx_mask & STATX_DIOALIGN) sector = std::max<uint64_t>(sector, st->stx_dio_offset_align);
+    st->stx_mask |= STATX_DIOALIGN;
+    st->stx_dio_mem_align = st->stx_dio_offset_align = sector;
+  }
+#endif
+  return r;
+}
+
+static bool is_direct(int fd) { return fcntl(fd, F_GETFL) & O_DIRECT; }
+
 extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
   size_t first = 0;
-  if (during_read && count > ATOMIC_WRITE_SIZE) {
-    first = ATOMIC_WRITE_SIZE;
+  if (is_direct(fd) && misaligned(buf, count, offset)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (during_read && count > SAFE_BLOCK_SIZE) {
+    first = SAFE_BLOCK_SIZE;
     if (syscall(SYS_pread64, fd, buf, first, offset) != (ssize_t)first) return -1;
     auto f = std::move(during_read);
     during_read = nullptr;
@@ -50,6 +79,10 @@ extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
 }
 
 extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+  if (is_direct(fd) && misaligned(buf, count, offset)) {
+    errno = EINVAL;
+    return -1;
+  }
   ssize_t r = syscall(SYS_pwrite64, fd, buf, count, offset);
   off_t h = hold_offset;
   if (h >= offset && h < offset + (off_t)count) {
@@ -322,6 +355,115 @@ static void return_codes() {
   CHECK(!db->dump_debug());
 }
 
+// A database can be moved between drives with different sector sizes, closed or after a crash.
+static void sector_sizes() {
+  std::mt19937_64 rng(5);
+  std::map<uint64_t, std::string> values;
+  uint64_t next = 1;
+  for (int round = 0; round < 12; round++) {
+    sector = round & 1 ? 4096 : 512;
+    auto db = open_db(1024, round % 3 ? 0 : HashDB::HDB_CHECK_HASH);
+    CHECK(((HDB *)db.get())->slice_[0]->block_size_ == sector);
+    for (auto &[k, v] : values) CHECK(has(db.get(), k, v));
+    for (int i = 0; i < 150; i++) {
+      std::string v(rng() % (i % 10 ? 900 : 20000), 'a' + next % 26);
+      CHECK(!put(db.get(), next, v, i % 7 ? Mode::Async : Mode::Flush));
+      values[next++] = v;
+      if (i % 11 == 0) {
+        auto it = values.begin();
+        std::advance(it, rng() % values.size());
+        Hits hits;
+        CHECK(!db->read(it->first, hits) && hits.size() == 1 && !db->remove(hits[0].data));
+        db->free_chunk(hits[0].data);
+        CHECK(get(db.get(), it->first) == 1);
+        values.erase(it);
+      }
+    }
+    if (round % 4 < 2) {
+      CHECK(!put(db.get(), next, "last", Mode::Flush));
+      values[next++] = "last";
+      CHECK(!((HDB *)db.get())->slice_[0]->gen_[0]->io_error_);
+      ((HDB *)db.release())->crash();
+    } else
+      CHECK(!db->close());
+  }
+}
+
+// Recovery which stops within a block must continue with the next one, and not bring back what was lost there.
+static void partly_filled_block() {
+  for (int lost : {2, 3}) {
+    sector = 512;
+    unlink("s0/hashdb.data");
+    auto db = open_db();
+    if (sector != 512) return;  // not possible on this drive
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    for (int i = 1; i <= 3; i++) CHECK(!put(db.get(), i, "value", Mode::Flush));
+    CHECK(g->header_->write_position_ == 3 * ATOMIC_WRITE_SIZE);
+    off_t start = g->data_offset_;
+    g->mutex_.lock();  // the index is on disk, but not yet the header
+    for (int p = 0; p < g->index_parts_; p++) g->write_index_part(p);
+    g->mutex_.unlock();
+    ((HDB *)db.release())->crash();
+    int fd = open("s0/hashdb.data", O_WRONLY);
+    char zeros[ATOMIC_WRITE_SIZE] = {};
+    off_t o = start + (lost - 1) * ATOMIC_WRITE_SIZE;
+    CHECK(fd >= 0 && pwrite(fd, zeros, sizeof(zeros), o) == sizeof(zeros) && !fsync(fd));
+    ::close(fd);
+    sector = 4096;
+    for (int round = 0; round < 2; round++) {
+      db = open_db();
+      for (int i = 1; i <= 3; i++) CHECK(i < lost ? has(db.get(), i, "value") : get(db.get(), i) == 1);
+      g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+      CHECK(g->header_->write_position_ == 4096 * (1 + (uint64_t)round));
+      CHECK(!put(db.get(), 4 + round, "more", Mode::Flush));
+      for (int i = 0; i <= round; i++) CHECK(has(db.get(), 4 + i, "more"));
+      ((HDB *)db.release())->crash();
+    }
+  }
+}
+
+// Buffers which are not a whole number of blocks, filled past the last whole one, over several passes.
+static void odd_buffer_size() {
+  for (uint64_t size : {(256 << 10) - 512, (256 << 10) + 100, 65536 + 3584}) {
+    auto open_odd = [&] {
+      auto db = HashDB::create();
+      db->write_buffer_size_ = size;
+      db->init_data_per_index_ = 256;
+      std::string file = "s" + std::to_string(size % 3);
+      mkdir(file.c_str(), 0700);
+      CHECK(!db->slice(file.c_str(), 4 << 20) && !db->open());
+      return db;
+    };
+    unlink(("s" + std::to_string(size % 3) + "/hashdb.data").c_str());
+    auto db = open_odd();
+    std::string v(400, 'o');
+    const uint64_t N = 16000;  // of 512 bytes, two passes
+    for (uint64_t i = 1; i <= N; i++) CHECK(!put(db.get(), i, v + std::to_string(i)));
+    CHECK(!put(db.get(), N + 1, v, Mode::Flush));
+    for (uint64_t i = N - 2000; i <= N; i++) CHECK(has(db.get(), i, v + std::to_string(i)));
+    CHECK(get(db.get(), 1) == 1);
+    ((HDB *)db.release())->crash();
+    db = open_odd();
+    for (uint64_t i = N - 2000; i <= N; i++) CHECK(has(db.get(), i, v + std::to_string(i)));
+    CHECK(!db->close());
+  }
+}
+
+// Data from the previous pass was looked for in the buffer which was about to overwrite it.
+static void read_before_overwrite() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  std::string v(900000, 'w');
+  CHECK(!put(db.get(), 1, v) && !put(db.get(), 2, "two", Mode::Flush));
+  for (uint64_t i = 3; !g->header_->phase_; i++) CHECK(!put(db.get(), i, v, Mode::Flush));
+  uint64_t pos = g->header_->write_position_;
+  CHECK(pos < 1000000 && has(db.get(), 2, "two"));
+  std::string big(1000000, 'b');
+  CHECK(!put(db.get(), 1000, big));  // stays in the buffer
+  CHECK(g->header_->write_position_ == pos);
+  CHECK(has(db.get(), 2, "two") && has(db.get(), 1000, big));
+}
+
 static void default_size() {
   CHECK(!put(open_db().get(), 3, "three", Mode::Flush));  // destroyed without close()
   auto db = HashDB::create();
@@ -449,7 +591,7 @@ static void overwritten_during_read() {
     CHECK(!db->slice(".", 4 << 20, true) && !db->open());
     Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
     uint64_t n = 1000;
-    std::string v(4000, 'v'), filler(4000, 'f');
+    std::string v(8000, 'v'), filler(4000, 'f');
     auto position = [&] {
       std::lock_guard<std::mutex> lock(g->mutex_);
       return std::make_pair(g->header_->write_position_, g->header_->phase_);
@@ -484,6 +626,7 @@ static void overwritten_during_read() {
     std::string r;
     int res = get(db.get(), 1, &r);
     CHECK(res == 1 || (res == 0 && r == v));
+    CHECK(!during_read || variant == 2);  // which may find it already overwritten
     during_read = nullptr;
     hold_offset = -1;
     CHECK(!db->close());
@@ -625,6 +768,8 @@ static const std::map<std::string, void (*)()> tests = {
     T(close_saves_index), T(chained),        T(write_error),   T(header_read_error),
     T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),
     T(overwritten_during_read), T(smaller_size), T(reinitialize), T(reinitialize_concurrently),
+    T(sector_sizes),      T(partly_filled_block), T(odd_buffer_size),
+    T(read_before_overwrite),
 #undef T
 };
 
@@ -636,8 +781,11 @@ int main(int argc, char **argv) {
   struct Child {
     std::string name, dir;
   };
+  std::vector<std::pair<std::string, uint64_t>> runs;
+  for (auto &name : names)
+    for (uint64_t s : {0, 4096}) runs.push_back({name, s});
   std::map<pid_t, Child> children;
-  for (auto &name : names) {
+  for (auto &[name, sector_size] : runs) {
     auto t = tests.find(name);
     if (t == tests.end()) {
       fprintf(stderr, "unknown test '%s'\n", name.c_str());
@@ -658,10 +806,11 @@ int main(int argc, char **argv) {
       if (chdir(dir) || !freopen("log", "w", stdout) || dup2(1, 2) < 0) _exit(1);
       setvbuf(stdout, nullptr, _IONBF, 0);
       alarm(TIMEOUT);
+      sector = sector_size;
       t->second();
       exit(0);
     }
-    children[pid] = {name, dir};
+    children[pid] = {name + (sector_size ? " (4KB sectors)" : ""), dir};
   }
   int failed = 0, status;
   for (pid_t pid; (pid = wait(&status)) > 0;) {
@@ -682,6 +831,6 @@ int main(int argc, char **argv) {
       unlink((c.dir + f).c_str());
     for (auto d : {"/s0", "/s1", "/s2", ""}) rmdir((c.dir + d).c_str());
   }
-  printf("%zu tests, %d failed\n", names.size(), failed);
+  printf("%zu tests, %d failed\n", runs.size(), failed);
   return failed != 0;
 }

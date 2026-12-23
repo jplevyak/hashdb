@@ -20,7 +20,8 @@
 #define BAD_DATA ((void *)(uintptr_t)-1)
 #define HDB_MAJOR_VERSION 1  // on-disk format, bump on incompatible changes
 #define HDB_MINOR_VERSION 1
-// ATOMIC_WRITE_SIZE is the max atomic write size (conservatively for different hardware types)
+// ATOMIC_WRITE_SIZE is the max atomic write size (conservatively for different hardware types) and the unit of
+// allocation.  I/O is in units of Slice::block_size_, which may be larger.
 #define ATOMIC_WRITE_SIZE 512
 // SAFE_BLOCK_SIZE is the min safe block size (e.g. 4096 for M.2 SSDs)
 #define SAFE_BLOCK_SIZE 4096
@@ -189,7 +190,7 @@ struct LogHeader {
   uint64_t last_write_serial_;
   uint64_t write_serial_;
   uint32_t length_;
-  uint32_t size_;
+  uint32_t size_;  // on disk, 0 is length_ rounded up to ATOMIC_WRITE_SIZE
   uint32_t initial_phase_;
   uint32_t final_phase_;
   uint8_t hash_[32];

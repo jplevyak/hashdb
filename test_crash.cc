@@ -2,7 +2,8 @@
 // the sectors written since the last sync are reverted.  Then the database is opened and must have
 //   - every write which was durable (unless since overwritten), and no remove which was durable undone
 //   - only values which were written, at most once, and none which were already found to be lost
-// This is repeated on the same database, with several databases in parallel.
+// This is repeated on the same database, with several databases in parallel, half of which are on an emulated drive
+// with 4KB sectors (and occasionally moved to one with 512 byte sectors).
 // Usage: test_crash [seconds [seed]]
 #include "gen.h"
 #include "hdb.h"
@@ -10,10 +11,12 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <random>
 #include <set>
@@ -35,8 +38,34 @@ static long writes_left = -1;  // till power loss, < 0 for never
 static double lose = 0.5;      // probability that an unsynced sector is lost
 static std::mt19937_64 disk_rng;
 
+// Emulate a drive with 4KB sectors: report the alignment it needs, and fail I/O without it.
+static uint64_t sector = ATOMIC_WRITE_SIZE;
+
+static bool misaligned(uintptr_t buf, size_t count, off_t offset) {
+  return sector && ((buf | count | offset) & (sector - 1));
+}
+
+extern "C" int statx(int fd, const char *path, int flags, unsigned mask, struct statx *st) noexcept {
+  int r = syscall(SYS_statx, fd, path, flags, mask, st);
+#ifdef STATX_DIOALIGN
+  if (!r && sector && (mask & STATX_DIOALIGN)) {
+    // the actual drive may need more
+    if (st->stx_mask & STATX_DIOALIGN) sector = std::max<uint64_t>(sector, st->stx_dio_offset_align);
+    st->stx_mask |= STATX_DIOALIGN;
+    st->stx_dio_mem_align = st->stx_dio_offset_align = sector;
+  }
+#endif
+  return r;
+}
+
+static void check_aligned(uintptr_t buf, size_t count, off_t offset) {
+  if (!misaligned(buf, count, offset)) return;
+  fprintf(stderr, "CHECK: misaligned I/O, offset %ld length %zu\n", (long)offset, count);
+  _exit(1);
+}
+
 // Set once open, to check the order of writes.
-static off_t header_offset = -1, index_begin, index_end, log_begin[2];
+static off_t header_offset = -1, index_begin, index_end, log_begin[2], data_begin;
 
 static void check_write_order(off_t offset) {
   if (header_offset < 0) return;
@@ -55,23 +84,27 @@ static void check_write_order(off_t offset) {
 
 static void power_loss() {
   std::set<off_t> kept;  // a later write reached the disk
-  uint8_t *b = (uint8_t *)new_aligned(ATOMIC_WRITE_SIZE);
+  uint8_t *b = (uint8_t *)new_aligned(sector);
   for (auto w = unsynced.rbegin(); w != unsynced.rend(); ++w)
-    for (size_t i = 0; i < w->old.size(); i += ATOMIC_WRITE_SIZE) {
+    for (size_t i = 0; i < w->old.size(); i += sector) {
       off_t o = w->offset + i;
       if (kept.count(o)) continue;
       if (std::uniform_real_distribution<>(0, 1)(disk_rng) >= lose) {
         kept.insert(o);
         continue;
       }
-      memcpy(b, &w->old[i], ATOMIC_WRITE_SIZE);
-      if (syscall(SYS_pwrite64, w->fd, b, ATOMIC_WRITE_SIZE, o) != ATOMIC_WRITE_SIZE) _exit(2);
+      memcpy(b, &w->old[i], sector);
+      if (syscall(SYS_pwrite64, w->fd, b, sector, o) != (ssize_t)sector) _exit(2);
     }
   _exit(0);
 }
 
+static void count_padding(const void *buf, size_t count, off_t offset);
+
 extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+  check_aligned((uintptr_t)buf, count, offset);
   std::lock_guard<std::mutex> lock(disk_mutex);
+  count_padding(buf, count, offset);
   if (writes_left >= 0 && count) {
     check_write_order(offset);
     void *old = new_aligned(count);
@@ -96,8 +129,9 @@ static int slow_read_interval = 0;
 
 extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
   size_t first = 0;
-  if (slow_read_interval && count > ATOMIC_WRITE_SIZE && ++reads % slow_read_interval == 0) {
-    first = ATOMIC_WRITE_SIZE;
+  check_aligned((uintptr_t)buf, count, offset);
+  if (slow_read_interval && count > sector && ++reads % slow_read_interval == 0) {
+    first = sector;
     if (disk_read(fd, buf, first, offset) != (ssize_t)first) return -1;
     usleep(reads % 7 * 10000);
   }
@@ -125,6 +159,18 @@ struct Shared {
   uint8_t state[MAX];
 };
 static Shared *shared;
+
+// The padding which fills each write to a whole number of sectors.
+static void count_padding(const void *buf, size_t count, off_t offset) {
+  if (header_offset < 0 || offset < data_begin || sector == ATOMIC_WRITE_SIZE) return;
+  for (size_t i = 0; i < count;) {
+    Data *d = (Data *)((char *)buf + i);
+    if (!d->size_) _exit(2);
+    uint64_t len = size_to_length(d->size_);
+    if (d->padding_ && len < sector) shared->total += len;
+    i += len;
+  }
+}
 
 static uint64_t key_of(int k) { return (k + 1) * 0x9E3779B97F4A7C15ull; }
 
@@ -164,6 +210,7 @@ static std::unique_ptr<HashDB> open_db(const Config &c) {
   db->sync_wait_msec_ = 5;
   CHECK(!db->slice(".", c.size), "slice");
   CHECK(!db->open(), "open");
+  if (sector > ATOMIC_WRITE_SIZE) shared->total += sector;  // starts with an entire one
   return db;
 }
 
@@ -261,6 +308,7 @@ static void workload(const Config &c, uint64_t seed) {
     index_begin = g->index_offset_;
     index_end = g->index_offset_ + g->index_size_;
     for (int i = 0; i < 2; i++) log_begin[i] = g->log_offset_[i];
+    data_begin = g->data_offset_;
     header_offset = g->header_offset_;
   }
   slow_read_interval = rng() % 2 ? 0 : 50;
@@ -314,7 +362,7 @@ static int run(void (*f)(const Config &, uint64_t), const Config &c, uint64_t ar
   return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
 }
 
-static int run_database(const Config &c, uint64_t seed, double seconds) {
+static int run_database(const Config &c, uint64_t seed, double seconds, uint64_t sector_size) {
   shared = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (shared == MAP_FAILED) return 1;
   std::mt19937_64 rng(seed);
@@ -322,12 +370,15 @@ static int run_database(const Config &c, uint64_t seed, double seconds) {
   int rounds = 0;
   while (std::chrono::steady_clock::now() < end && shared->nkeys < Shared::MAX / 2) {
     uint64_t s = rng();
+    auto pick_sector = [&] { sector = rng() % 8 ? sector_size : ATOMIC_WRITE_SIZE; };
+    pick_sector();
     int r = run(workload, c, s);
     if (r == 0) shared->crashes++;
     if (r != 0 && r != 3) {
       printf("FAIL: seed %lu round %d: workload %s %d\n", seed, rounds, r < 0 ? "signal" : "exit", abs(r));
       return 1;
     }
+    pick_sector();
     r = run([](const Config &c, uint64_t clean) { verify(c, clean); }, c, rng() % 2);
     if (r) {
       printf("FAIL: seed %lu round %d: verify after %s: %s %d\n", seed, rounds, r ? "crash or close" : "",
@@ -362,7 +413,7 @@ int main(int argc, char **argv) {
     }
     if (!pid) {
       if (chdir(dir)) _exit(1);
-      int r = run_database(configs[i % 4], seed + i, seconds);
+      int r = run_database(configs[i % 4], seed + i, seconds, i < 4 ? ATOMIC_WRITE_SIZE : 4096);
       fflush(stdout);
       _exit(r);
     }

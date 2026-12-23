@@ -6,6 +6,7 @@
 #include "hdb.h"
 #include "gen.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <assert.h>
@@ -19,14 +20,23 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <cstring>
-#ifdef linux
+#ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/fs.h>
-#include <linux/hdreg.h>
-// #include "hdparm.h"
 #endif
 
 void fail(const char *s, ...);
+
+// The alignment which the file system and drive need for direct I/O.
+static uint64_t file_block_size(int fd) {
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+  struct statx st;
+  if (!::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) && (st.stx_mask & STATX_DIOALIGN) &&
+      st.stx_dio_offset_align)
+    return st.stx_dio_offset_align;
+#endif
+  return SAFE_BLOCK_SIZE;  // unknown, this is enough for either sector size
+}
 
 Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alayout_size) {
   struct stat stat_buf;
@@ -62,7 +72,7 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
     strcat(p, "/hashdb.data");
     pathname_ = strdup(p);
   } else {
-#ifndef linux
+#ifndef __linux__
     fail("raw devices not supported");
 #else
     if (::ioctl(fd_, BLKGETSIZE64, &size_)) fail("unable to get raw device size");
@@ -81,28 +91,20 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
     if (dir_fd >= 0) ::close(dir_fd);
   }
   if (::fstat(fd_, &stat_buf)) fail("unable to stat '%s'", pathname_);
-  block_size_ = SAFE_BLOCK_SIZE;
   if (!is_raw_) {
     if ((stat_buf.st_mode & S_IFMT) != S_IFREG) fail("bad file type '%s'", pathname_);
     size_ = stat_buf.st_size;
     file_size_ = size_;
+    block_size_ = file_block_size(fd_);
   } else {
-#ifdef linux
-    if (::ioctl(fd_, BLKSSZGET, &block_size_)) fail("unable to get block size '%s'", pathname_);
-    uint16_t id[256];
-    bool write_cache_disabled = 0;
-    if (!::ioctl(fd_, HDIO_GET_IDENTITY, id))
-      if (id[82] & 0x20) write_cache_disabled = id[85] & 0x20 ? false : true;
-    if (!write_cache_disabled) {
-      if (::ioctl(fd_, HDIO_SET_WCACHE, 0)) {
-        // uint8_t setcache[4] = {0xef, 0, 0x82, 0};
-        // if (do_drive_cmd(fd, setcache))
-        //   hdb->warn("unable to disable write cache, data loss possible on power loss '%s': %s", pathname,
-        //             strerror(errno));
-      }
-    }
+#ifdef __linux__
+    int sector_size = 0;
+    if (::ioctl(fd_, BLKSSZGET, &sector_size)) fail("unable to get block size '%s'", pathname_);
+    block_size_ = sector_size;
 #endif
   }
+  if (block_size_ > SAFE_BLOCK_SIZE) hdb_->warn("unsupported block size %d '%s'", (int)block_size_, pathname_);
+  block_size_ = std::clamp<uint64_t>(block_size_, ATOMIC_WRITE_SIZE, SAFE_BLOCK_SIZE);
   if (layout_size_ && layout_size_ != HASHDB_SLICE_SIZE_MAX) {
     // Only ever extend a file, it may have a larger database.
     if (!is_raw_ && size_ < layout_size_) {

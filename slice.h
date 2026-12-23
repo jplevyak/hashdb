@@ -17,7 +17,7 @@ class Slice {
   uint64_t layout_size_;
   uint64_t size_;
   uint64_t file_size_{0};  // 0 for raw devices
-  uint32_t block_size_;
+  uint64_t block_size_;    // alignment of I/O, from ATOMIC_WRITE_SIZE to SAFE_BLOCK_SIZE
   uint32_t is_raw_ : 1;
   uint32_t is_file_ : 1;
   uint32_t is_dir_ : 1;

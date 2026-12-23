@@ -129,6 +129,7 @@ Recovery cost is proportional to the amount of data written since the last succe
 
 ## Storage Format Constants
 *   `ATOMIC_WRITE_SIZE`: 512 bytes (aligned for atomic sector writes, unit of allocation).
+*   `Slice::block_size_`: 512 to 4096 bytes, the alignment which direct I/O needs. This is the logical sector size of a raw device, and for a file what `statx(STATX_DIOALIGN)` reports, or 4096 if the kernel or file system does not report it. Records are always in units of 512 bytes. With a larger block size, each write of a buffer is filled to a whole block with a padding record, reads include the entire blocks around the record, and after opening writes start with a new block. The format is the same, so that a database can be moved between drives. On a drive with 4KB sectors every flush uses at least 4KB, so small synchronous writes by a single thread use more space there.
 *   `SAFE_BLOCK_SIZE`: 4096 bytes (safe for atomic writes on modern storage like SSDs).
 *   `BUCKETS_PER_SECTOR`: 6.
 *   `ELEMENTS_PER_SECTOR`: 64 (Index entries).

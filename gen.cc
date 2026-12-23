@@ -406,23 +406,25 @@ int Gen::recovery() {
 
 int Gen::recover_log() {
   int ret = 0;
-  uint64_t size = log_buffer_size_;
+  uint64_t size = ROUND_TO(log_buffer_size_, SAFE_BLOCK_SIZE);
   uint8_t *buf = (uint8_t *)new_aligned(size);
   for (uint64_t pos = 0; pos < log_size_;) {
-    uint64_t bytes = std::min(size, log_size_ - pos);
-    if (pread(slice_->fd_, buf, bytes, log_offset_[log_phase()] + pos) != (ssize_t)bytes) {
+    // The records are not aligned if these were written with a smaller block size.
+    uint64_t start = ROUND_DOWN(pos, block_size()), skip = pos - start;
+    uint64_t bytes = std::min(size, log_size_ - start);
+    if (pread(slice_->fd_, buf, bytes, log_offset_[log_phase()] + start) != (ssize_t)bytes) {
       hdb()->err("unable to read log for gen %d '%s'", igen_, slice_->pathname_);
       ret = -1;
       break;
     }
-    LogHeader *h = (LogHeader *)buf;
+    LogHeader *h = (LogHeader *)(buf + skip);
     // All records in the log are relative to the header on disk.
     if (h->magic_ != LOG_MAGIC || h->initial_phase_ != header_->phase_ ||
         h->last_write_position_ != header_->write_position_ || h->last_write_serial_ != header_->write_serial_ ||
         h->length_ < sizeof(LogHeader) || h->length_ > log_size_ - pos)
       break;
-    if (h->length_ > bytes) {  // written with a larger buffer
-      size = ROUND_TO((uint64_t)h->length_, SAFE_BLOCK_SIZE);
+    if (h->length_ > bytes - skip) {  // more than is in the buffer
+      size = ROUND_TO(skip + h->length_, SAFE_BLOCK_SIZE);
       delete_aligned(buf);
       buf = (uint8_t *)new_aligned(size);
       continue;
@@ -430,14 +432,16 @@ int Gen::recover_log() {
     uint8_t hash[BLAKE3_OUT_LEN];
     hash_log(h, hash);
     if (memcmp(hash, h->hash_, BLAKE3_OUT_LEN)) break;  // the write was interrupted
+    uint64_t len = h->size_ ? h->size_ : ROUND_TO((uint64_t)h->length_, ATOMIC_WRITE_SIZE);
+    if (len < h->length_ || len % ATOMIC_WRITE_SIZE) break;
     set_committed(h->write_position_, h->write_serial_, h->final_phase_);
-    for (uint8_t *b = buf + sizeof(LogHeader), *end = buf + h->length_; b + sizeof(LogEntry) <= end;) {
+    for (uint8_t *b = (uint8_t *)(h + 1), *end = (uint8_t *)h + h->length_; b + sizeof(LogEntry) <= end;) {
       LogEntry *e = (LogEntry *)b;
       if (e->nkeys_ > (uint64_t)(end - b) / sizeof(uint64_t) || b + e->size() > end) break;
       commit_log_entry(e);
       b += e->size();
     }
-    pos += ROUND_TO((uint64_t)h->length_, ATOMIC_WRITE_SIZE);
+    pos += len;
   }
   delete_aligned(buf);
   return ret;
@@ -445,7 +449,7 @@ int Gen::recover_log() {
 
 int Gen::recover_data() {
   int ret = 0;
-  uint64_t size = std::min(2 * hdb()->write_buffer_size_, data_size_);
+  uint64_t size = std::min(ROUND_TO(2 * hdb()->write_buffer_size_, SAFE_BLOCK_SIZE), data_size_);
   uint8_t *buf = (uint8_t *)new_aligned(size);
   uint64_t start = 0, bytes = 0;  // the part of the data area in buf
   while (1) {
@@ -459,13 +463,13 @@ int Gen::recover_data() {
     Data *d;
     while (1) {
       if (pos < start || pos + need > start + bytes) {
-        if (need > size) {
-          size = ROUND_TO(need, SAFE_BLOCK_SIZE);
+        start = ROUND_DOWN(pos, block_size());
+        if (pos + need > start + size) {
+          size = ROUND_TO(pos + need - start, SAFE_BLOCK_SIZE);
           delete_aligned(buf);
           buf = (uint8_t *)new_aligned(size);
         }
-        start = pos;
-        bytes = std::min(size, data_size_ - pos);
+        bytes = std::min(size, data_size_ - start);
         if (pread(slice_->fd_, buf, bytes, data_offset_ + start) != (ssize_t)bytes) {
           hdb()->err("unable to read data for gen %d '%s'", igen_, slice_->pathname_);
           ret = -1;
@@ -539,6 +543,11 @@ int Gen::open() {
     b.start_ = (uint8_t *)new_aligned(hdb()->write_buffer_size_);
     b.end_ = b.start_ + hdb()->write_buffer_size_;
   }
+  // Drop the entries for writes which were lost, before moving the position past any of these.
+  init_committed();
+  for (int s = 0; s < sectors(); s++) clean_sector(s);
+  // Start with an entire block, recovery may have stopped within one.
+  header_->write_position_ = ROUND_TO(header_->write_position_, block_size());
   reset_buffers();
   total_ = committed_total_ = 0;
   // Writes which were lost in a crash may have been followed by others which were not.  Skip serials so
@@ -547,7 +556,6 @@ int Gen::open() {
   if (!header_->clean_) header_->unverified_ = 2;
   if (!hdb()->read_only_) header_->clean_ = 0;
   init_committed();
-  for (int s = 0; s < sectors(); s++) clean_sector(s);
   if (checkpoint()) goto Lerror;
   opened_ = true;
   mutex_.unlock();
@@ -794,26 +802,31 @@ void Gen::periodic_sync() {
   sync_index(sync_part_ + 1, 1);  // write one more
 }
 
+// A record without data, d must be zero.
+static void init_padding(Gen *g, Data *d, uint64_t pos, uint32_t size, uint64_t last_serial) {
+  d->magic_ = DATA_MAGIC;
+  d->write_serial_ = last_serial;  // that of the last record
+  d->slice_ = g->slice_->islice_;
+  d->gen_ = g->igen_;
+  d->padding_ = 1;
+  d->offset_ = pos / ATOMIC_WRITE_SIZE;
+  d->length_ = size_to_length(size) - sizeof(Data) - sizeof(DataFooter);
+  d->size_ = size;
+}
+
 // Fill from the end of the buffer's data to the end of the data area with padding records.
 static int write_padding(WriteBuffer *b) {
   Gen *g = b->gen_;
   int res = 0;
   Data *d = (Data *)new_aligned(g->data_size_ - b->pad_position_);
   memset((void *)d, 0, g->data_size_ - b->pad_position_);
-  d->magic_ = DATA_MAGIC;
-  d->write_serial_ = b->committed_write_serial_ - 1;  // that of the last record
-  d->slice_ = g->slice_->islice_;
-  d->gen_ = g->igen_;
-  d->padding_ = 1;
   // not all lengths can be represented by a single record
   for (uint64_t pos = b->pad_position_; pos < g->data_size_;) {
     uint64_t left = g->data_size_ - pos;
     uint32_t size = length_to_size(left);
     if (size_to_length(size) > left) size--;
     uint64_t len = size_to_length(size);
-    d->offset_ = pos / ATOMIC_WRITE_SIZE;
-    d->length_ = len - sizeof(Data) - sizeof(DataFooter);
-    d->size_ = size;
+    init_padding(g, d, pos, size, b->committed_write_serial_ - 1);
     if (g->pwrite(g->slice_->fd_, d, len, g->data_offset_ + pos) != (ssize_t)len) {
       res = -1;
       g->hdb()->err("write error, errno %d slice %d generation %d offset %lld length %d", errno, g->slice_->islice_,
@@ -870,6 +883,14 @@ void Gen::write_buffer(int force_wrap) {
   w.writing_ = 1;
   w.pad_position_ = 0;
   w.sequence_ = ++write_sequence_;
+  // Fill the last block.  The data area is a whole number of blocks, as is the memory for the buffer.
+  uint64_t used = w.cur_ - w.start_, pad = ROUND_TO(used, block_size()) - used;
+  if (pad) {
+    memset(w.cur_, 0, pad);
+    init_padding(this, (Data *)w.cur_, header_->write_position_ + used, length_to_size(pad),
+                 header_->write_serial_ - 1);
+    w.cur_ += pad;
+  }
   total_ += w.cur_ - w.start_;
 
   uint64_t new_write_position = header_->write_position_ + (w.cur_ - w.start_);
@@ -922,11 +943,12 @@ static void add_log_header(WriteBuffer *b) {
   h->initial_phase_ = g->sync_header_->phase_;
   h->last_write_position_ = g->sync_header_->write_position_;
   h->last_write_serial_ = g->sync_header_->write_serial_;
+  uint32_t s = ROUND_TO(l, g->block_size());
   h->length_ = l;
+  h->size_ = s;
   hash_log(h, h->hash_);
 
   // padding
-  uint32_t s = ROUND_TO(l, ATOMIC_WRITE_SIZE);
   if (s - l) memset(b->cur_, 0, s - l);
   b->cur_ += s - l;  // pad out
 }
@@ -961,7 +983,7 @@ void Gen::write_log_buffer() {
   assert(!b.writing_ && b.committed_write_serial_ <= committed_write_serial_);
   b.writing_ = 1;
   while (log_writing_) wait();  // in order
-  uint64_t len = ROUND_TO((uint64_t)(b.cur_ - b.start_), ATOMIC_WRITE_SIZE);
+  uint64_t len = ROUND_TO((uint64_t)(b.cur_ - b.start_), block_size());
   while (log_position_ + len > log_size_ && !io_error_) sync_index(index_parts_);
   log_writing_ = 1;
   cur_log_ = (cur_log_ + 1) % LOG_BUFFERS;
@@ -1459,9 +1481,12 @@ int Gen::read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit) 
 Data *Gen::read_data(Index *i) {
   uint32_t l = size_to_length(i->size_);
   uint64_t o = data_offset_ + ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
+  // Read entire blocks.
+  uint64_t start = ROUND_DOWN(o, block_size()), bytes = ROUND_TO(o + l, block_size()) - start;
   uint64_t total = 0;
-  void *buf = new_aligned(l);
+  void *buf = new_aligned(bytes);
   for (int x = 0; x < WRITE_BUFFERS; x++) {
+    if (wbuf_[x].phase_ != i->phase_) continue;  // it will overwrite this data, which is still on disk
     if (wbuf_[x].offset_ <= o && o + l <= wbuf_[x].offset_ + (wbuf_[x].cur_ - wbuf_[x].start_)) {
       memcpy(buf, wbuf_[x].start_ + (o - wbuf_[x].offset_), l);
       goto Lfound;
@@ -1474,11 +1499,12 @@ Data *Gen::read_data(Index *i) {
   }
   total = total_;
   mutex_.unlock();
-  if (pread(slice_->fd_, buf, l, (off_t)o) != l) {
+  if (pread(slice_->fd_, buf, bytes, (off_t)start) != (ssize_t)bytes) {
     delete_aligned(buf);
     mutex_.lock();
     return (Data *)BAD_DATA;
   }
+  if (o != start) memmove(buf, (char *)buf + (o - start), l);  // the caller frees the address of the record
   mutex_.lock();
   // The data was intact when the read started, and after an entire pass the position would be valid again.
   if (verify_offset(this, i) || is_overwritten(this, i) || total_ - total >= data_size_) goto Lreturn;
