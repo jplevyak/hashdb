@@ -34,6 +34,8 @@ class HashDB {
   using WriteCallback = std::function<void(int)>;
   using ReadCallback = std::function<void(int, std::vector<Extent>)>;
 
+  using BatchReadCallback = std::function<void(size_t, int, std::vector<Extent>)>;
+
   using SerializeFn = std::function<uint64_t(std::span<uint8_t>)>;
 
   // Specify a contiguous part of the database, may be a raw disk, directory or file.
@@ -57,6 +59,13 @@ class HashDB {
   // Returns 0 on success, 1 on a miss, -1 on an error.
   int read(uint64_t key, std::vector<Extent> &hit);
   int read(uint64_t key, ReadCallback callback, bool immediate_miss = false);
+
+  // Read many keys, faster than one at a time.  The callback is called once for each key with its position in "keys",
+  // the result as above, and the chunks.  They are in no particular order and other threads may call it, several at once.
+  // It must not block or wait for other reads, as with io_uring (Linux 5.6 or later) a few threads do all of them.
+  // Otherwise these use the thread pool.  Returns without waiting: 0 on success, -1 if the database is not open, when
+  // the callback is not called.  "keys" are copied.  At most 256 are read from disk at once and the rest wait.
+  int read(std::span<const uint64_t> keys, BatchReadCallback callback);
 
   // Write a continguous block of data and associate with the given key(s).
   // When a callback is provided, "data" and "keys" must be valid
@@ -100,6 +109,7 @@ class HashDB {
   bool chain_collisions_ = false;  // for write-only only
   bool check_hash_ = false;       // Verify blake3 hash on read from disk
   bool read_only_ = false;        // Read only mode
+  int io_uring_threads_ = 4;      // for reads of many keys, 0 to use the thread pool
   std::unique_ptr<ThreadPool> thread_pool_;
 
   int verify();      // Verify integrity of the database metadata (very expensive).

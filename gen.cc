@@ -1481,78 +1481,139 @@ int Gen::write_remove(uint64_t *key, int nkeys, Index *i) {
   return 0;
 }
 
-int Gen::read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit) {
-  Data *d = read_data(i);
-  if (d == BAD_DATA) return -1;
-  if (!d) return 0;
+// Add the value to the hits if it is for this key, otherwise free it.  Returns false on an error.
+bool add_hit(Data *d, uint64_t key, std::vector<HashDB::Extent> &hit) {
+  if (d == BAD_DATA) return false;
+  if (!d) return true;
   for (uint32_t x = 0; x < d->nkeys_; x++) {
     if (d->chain_[x].key_ == key) {
       hit.push_back(HashDB::Extent());
       HashDB::Extent &e = hit.back();
       e.data = DATA_TO_PTR(d);
       e.len = d->length_;
-      return 0;
+      return true;
     }
   }
   delete_aligned(d);
-  return 0;
+  return true;
+}
+
+int Gen::read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit) {
+  return add_hit(read_data(i), key, hit) ? 0 : -1;
 }
 
 Data *Gen::read_data(Index *i) {
+  DataRead r = begin_read(i);
+  if (!r.from_disk) return r.data;
+  mutex_.unlock();
+  read_from_disk(r);
+  mutex_.lock();
+  return finish_read(r);
+}
+
+// Reading a record is in three parts, so that the lock is not held while waiting for the disk.  First, with the lock,
+// find where it is.  If it is not on disk then that is all, and the result is in "data".
+DataRead Gen::begin_read(Index *i) {
+  DataRead r;
+  r.index = *i;
   uint32_t l = size_to_length(i->size_);
   uint64_t o = data_offset_ + ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
-  // Read entire blocks.
-  uint64_t start = ROUND_DOWN(o, block_size()), bytes = ROUND_TO(o + l, block_size()) - start;
-  uint64_t total = total_;
-  void *buf = new_aligned(bytes);
-  Data *d = (Data *)buf;
-  bool unverified = header_->unverified_ > (i->phase_ == committed_phase_ ? 1 : 0);
-  bool hash_ok = true;
+  r.unverified = header_->unverified_ > (i->phase_ == committed_phase_ ? 1 : 0);
   for (int x = 0; x < WRITE_BUFFERS; x++) {
     if (wbuf_[x].phase_ != i->phase_) continue;  // it will overwrite this data, which is still on disk
     if (wbuf_[x].offset_ <= o && o + l <= wbuf_[x].offset_ + (wbuf_[x].cur_ - wbuf_[x].start_)) {
       // Has not been read from disk so there is no need to check the hash, which might be being set.
       uint8_t *b = wbuf_[x].start_ + (o - wbuf_[x].offset_);
-      memcpy(buf, b, offsetof(Data, hash_));
+      r.buf = new_aligned(l);
+      Data *d = (Data *)r.buf;
+      memcpy(r.buf, b, offsetof(Data, hash_));
       memset(d->hash_, 0, sizeof(d->hash_));
       memcpy((void *)d->chain_, b + offsetof(Data, chain_), l - offsetof(Data, chain_));
-      goto Lfound;
+      r.data = check_read(r);
+      return r;
     }
   }
   if (verify_offset(this, i) || is_overwritten(this, i)) {
     if (STALE_INDEX_RESULT)
       hdb()->warn("state index entry, slice %d generation %d offset %lld", slice_->islice_, igen_, o);
-    goto Lreturn;
+    return r;
   }
-  mutex_.unlock();
-  if (pread(slice_->fd_, buf, bytes, (off_t)start) != (ssize_t)bytes) {
-    delete_aligned(buf);
-    mutex_.lock();
+  // Read entire blocks.
+  r.start = ROUND_DOWN(o, block_size());
+  r.bytes = ROUND_TO(o + l, block_size()) - r.start;
+  r.total = total_;
+  r.buf = new_aligned(r.bytes);
+  r.from_disk = true;
+  return r;
+}
+
+// Second, without the lock.
+void Gen::read_from_disk(DataRead &r) {
+  loaded(r, pread(slice_->fd_, r.buf, r.bytes, (off_t)r.start) == (ssize_t)r.bytes);
+}
+
+void Gen::loaded(DataRead &r, bool ok) {
+  r.ok = ok;
+  if (!ok) return;
+  uint32_t l = size_to_length(r.index.size_);
+  uint64_t o = data_offset_ + ((uint64_t)r.index.offset_) * ATOMIC_WRITE_SIZE;
+  if (o != r.start) memmove(r.buf, (char *)r.buf + (o - r.start), l);  // the caller frees the address of the record
+  Data *d = (Data *)r.buf;
+  if (hdb()->check_hash_ || r.unverified) r.hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
+}
+
+// Third, with the lock again: was it overwritten?
+Data *Gen::finish_read(DataRead &r) {
+  if (!r.ok) {
+    delete_aligned(r.buf);
     return (Data *)BAD_DATA;
   }
-  if (o != start) memmove(buf, (char *)buf + (o - start), l);  // the caller frees the address of the record
-  if (hdb()->check_hash_ || unverified) hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
-  mutex_.lock();
   // The data was intact when the read started, and after an entire pass the position would be valid again.
-  if (verify_offset(this, i) || is_overwritten(this, i) || total_ - total >= data_size_) goto Lreturn;
-Lfound:
+  if (verify_offset(this, &r.index) || is_overwritten(this, &r.index) || total_ - r.total >= data_size_) {
+    delete_aligned(r.buf);
+    return nullptr;
+  }
+  return check_read(r);
+}
+
+Data *Gen::check_read(DataRead &r) {
+  Data *d = (Data *)r.buf;
+  uint32_t l = size_to_length(r.index.size_);
+  uint64_t o = data_offset_ + ((uint64_t)r.index.offset_) * ATOMIC_WRITE_SIZE;
   if (d->remove_) goto Lreturn;
-  if (check_data(d, o, l, i->offset_, unverified)) goto Lreturn;  // errors are expected if unverified
-  if (!hash_ok && unverified) goto Lreturn;  // overwritten before a crash
-  if (!hash_ok) {
+  if (check_data(d, o, l, r.index.offset_, r.unverified)) goto Lreturn;  // errors are expected if unverified
+  if (!r.hash_ok && r.unverified) goto Lreturn;                          // overwritten before a crash
+  if (!r.hash_ok) {
     hdb()->err("hash mismatch reading data at offset %llu slice %d gen %d", o, slice_->islice_, igen_);
-    goto Lreturn_error;
+    delete_aligned(r.buf);
+    return (Data *)BAD_DATA;
   }
 
   if (!SLICE_INDEX_MISMATCH_RESULT)  // fixup slice number
     d->slice_ = slice_->islice_;
   return d;
-Lreturn_error:
-  delete_aligned(buf);
-  return (Data *)BAD_DATA;
 Lreturn:
-  delete_aligned(buf);
-  return 0;
+  delete_aligned(r.buf);
+  return nullptr;
+}
+
+// For BatchReader, begin all the reads for a key.  Call without the lock.
+void Gen::begin_read(uint64_t key, std::vector<DataRead> &reads) {
+  std::vector<Index> rd;
+  std::lock_guard<std::mutex> lock(mutex_);
+  find_indexes(key, rd);
+  for (auto &i : rd) reads.push_back(begin_read(&i));
+}
+
+// For BatchReader, after reading from the disk.  If that failed try again without io_uring, which may not be supported
+// by the file system, and can return part of the data.  Call without the lock.
+Data *Gen::end_read(DataRead &r, bool ok) {
+  if (ok)
+    loaded(r, true);
+  else
+    read_from_disk(r);
+  std::lock_guard<std::mutex> lock(mutex_);
+  return finish_read(r);
 }
 
 void Gen::find_indexes(uint64_t key, std::vector<Index> &rd) {

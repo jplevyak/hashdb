@@ -9,6 +9,8 @@
 #include <barrier>
 #include <vector>
 
+class BatchReader;
+
 class HDB : public HashDB {
  public:
   std::vector<std::unique_ptr<Slice>> slice_;
@@ -21,6 +23,7 @@ class HDB : public HashDB {
   void free_slices();
 
   std::unique_ptr<ThreadPool> io_pool_;  // writes to disk
+  std::unique_ptr<BatchReader> batch_reader_;  // null if io_uring is not available
   uint32_t thread_pool_allocated_ : 1 = 0;
   int thread_pool_max_threads_{std::numeric_limits<int>::max()};
   std::atomic<uint32_t> current_write_slice_{0};

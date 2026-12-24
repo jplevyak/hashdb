@@ -73,7 +73,8 @@ static void check_write_order(off_t offset) {
     const char *error = nullptr;
     if (offset == header_offset && w.offset >= index_begin && w.offset < index_end)
       error = "header written before the index was synced";
-    if ((offset == log_begin[0] || offset == log_begin[1]) && w.offset == header_offset)
+    // The header which may still be on disk needs this log.  The other one can be written at any time.
+    if (w.offset == header_offset && offset == log_begin[((Header *)w.old.data())->index_serial_ & 1])
       error = "log reused before the header was synced";
     if (error) {
       fprintf(stderr, "CHECK: %s\n", error);
@@ -125,7 +126,7 @@ static ssize_t disk_read(int fd, void *buf, size_t count, off_t offset) {
 
 // Occasionally a read is interrupted for long enough for the data to be overwritten.
 static std::atomic<int> reads;
-static int slow_read_interval = 0;
+static std::atomic<int> slow_read_interval{0};
 
 extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
   size_t first = 0;
@@ -137,6 +138,17 @@ extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
   }
   ssize_t r = disk_read(fd, (char *)buf + first, count - first, offset + first);
   return r < 0 ? r : r + first;
+}
+
+// The same for reads of many keys, before these are submitted and before the results are seen.
+extern "C" int hdb_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
+  auto sleep = [&] {
+    if (slow_read_interval && to_submit > 1 && ++reads % slow_read_interval == 0) usleep(reads % 7 * 10000);
+  };
+  sleep();
+  int r = syscall(SYS_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0);
+  sleep();
+  return r;
 }
 
 extern "C" int fdatasync(int) {
@@ -234,6 +246,34 @@ static void complete(int k, KeyState s, bool is_durable, size_t before) {
 // power loss are at positions where later ones could be expected.
 static int sync_interval = 10;
 static bool same_size = false;
+static std::atomic<long> batch_reads;
+
+static void read_many(HashDB *db, std::mt19937_64 &rng) {
+  int n = shared->nkeys;
+  if (!n) return;
+  std::vector<uint64_t> keys(1 + rng() % 40);
+  std::vector<std::pair<int, bool>> expect;  // and whether it is already gone
+  std::unique_lock<std::mutex> state_lock(done_mutex);
+  for (auto &key : keys) {
+    int k = std::max<int>(0, n - 1 - rng() % 5000);
+    expect.push_back({k, shared->state[k] == GONE});
+    key = key_of(k);
+  }
+  state_lock.unlock();
+  CHECK(!db->read(keys,
+                  [db, expect](size_t i, int r, Hits hits) {
+                    std::lock_guard<std::mutex> lock(disk_mutex);  // not after the power has failed
+                    auto [k, gone] = expect[i];
+                    CHECK(r == (hits.size() ? 0 : 1) && hits.size() <= 1, "key %d result %d", k, r);
+                    CHECK(!gone || hits.empty(), "key %d reappeared", k);
+                    for (auto &h : hits) {
+                      CHECK(value_ok(k, h), "key %d has the wrong value", k);
+                      db->free_chunk(h.data);
+                    }
+                    batch_reads++;
+                  }),
+        "read many");
+}
 
 static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
   std::mt19937_64 rng(seed);
@@ -245,6 +285,7 @@ static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
       before = done.size();
     }
     int m = rng() % (2 * sync_interval);
+    if (rng() % 20 == 0) read_many(db, rng);
     Mode mode = m == 0 ? Mode::Flush : m == 1 ? Mode::Sync : Mode::Async;
     if (mine.size() && rng() % 4 == 0) {
       size_t i = rng() % mine.size();
@@ -276,9 +317,13 @@ static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
       for (uint32_t i = 0; i < len; i++) v[i] = k * 31 + i * (k | 1);
       shared->length[k] = len;
       shared->position[k] = shared->total += size_to_length(length_to_size(len + 92));
-      shared->state[k] = MAYBE;
+      {
+        std::lock_guard<std::mutex> lock(done_mutex);
+        shared->state[k] = MAYBE;
+      }
       if (db->write(key_of(k), v.data(), len, mode)) {
         CHECK(!((HDB *)db)->slice_[0]->gen_[0]->io_error_, "io error");
+        std::lock_guard<std::mutex> lock(done_mutex);
         shared->state[k] = GONE;  // no space in the index
         continue;
       }
@@ -328,11 +373,26 @@ static void verify(const Config &c, bool clean) {
   Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
   // Padding, which is not counted, is less than the largest value for each pass.
   uint64_t keep = g->data_size_ - g->data_size_ / 8 - 2 * c.max_value;
-  for (int k = 0; k < shared->nkeys && k < Shared::MAX; k++) {
+  // Half of the time read all of the keys at once.
+  int n = std::min<int>(shared->nkeys, Shared::MAX);
+  std::vector<Hits> all(n);
+  if (clean) {
+    std::vector<uint64_t> keys;
+    for (int k = 0; k < n; k++) keys.push_back(key_of(k));
+    std::atomic<int> done{0};
+    CHECK(!db->read(keys,
+                    [&](size_t k, int, Hits hits) {
+                      all[k] = std::move(hits);
+                      done++;
+                    }),
+          "read many");
+    while (done < n) usleep(100);
+  }
+  for (int k = 0; k < n; k++) {
     uint8_t &s = shared->state[k];
     if (s == UNUSED) continue;
-    Hits hits;
-    db->read(key_of(k), hits);
+    Hits hits = std::move(all[k]);
+    if (!clean) db->read(key_of(k), hits);
     CHECK(hits.size() <= 1, "key %d has %zu values", k, hits.size());
     if (hits.size()) {
       CHECK(value_ok(k, hits[0]), "key %d has the wrong value", k);

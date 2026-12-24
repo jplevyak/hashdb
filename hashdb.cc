@@ -5,6 +5,7 @@
 #include "hdb.h"
 #include "slice.h"
 #include "gen.h"
+#include "batch_reader.h"
 #include "prime.h"
 
 #include <cerrno>
@@ -186,6 +187,7 @@ int HashDB::open(int options) {
     assert(!hdb->sync_thread_.joinable());
     hdb->exiting_ = 0;
     hdb->sync_thread_ = ThreadPool::thread_create(sync_main, this);
+    if (io_uring_threads_ > 0) hdb->batch_reader_ = BatchReader::create(hdb);
   }
   return r;
 }
@@ -273,6 +275,16 @@ int HashDB::read(uint64_t key, ReadCallback callback, bool immediate_miss) {
     areader[i].head = areader;
     hdb->thread_pool_->add_job((void *(*)(void *))do_read_job, (void *)&areader[i]);
   }
+  return 0;
+}
+
+int HashDB::read(std::span<const uint64_t> keys, BatchReadCallback callback) {
+  HDB *hdb = ((HDB *)this);
+  if (hdb->batch_reader_) return hdb->batch_reader_->read(keys, std::move(callback));
+  if (!thread_pool_ || hdb->slice_.empty()) return -1;
+  auto shared = std::make_shared<BatchReadCallback>(std::move(callback));
+  for (size_t i = 0; i < keys.size(); i++)
+    read(keys[i], [shared, i](int r, std::vector<Extent> hit) { (*shared)(i, r, std::move(hit)); });
   return 0;
 }
 
@@ -458,7 +470,9 @@ int HashDB::close() {
       hdb->sync_thread_.join();
     }
   }
+  if (hdb->batch_reader_) hdb->batch_reader_->stop();
   if (hdb->thread_pool_allocated_) thread_pool_.reset();  // completes the outstanding operations
+  hdb->batch_reader_.reset();                             // which may have tried to use it
   int res = close_slices(hdb);
   hdb->mutex_.lock();
   hdb->io_pool_.reset();
@@ -487,6 +501,7 @@ void HDB::crash() {
       hdb->sync_thread_.join();
     }
   }
+  if (hdb->batch_reader_) hdb->batch_reader_->stop();
   // Explicitly do NOT close slices or sync
   // But we might want to close file descriptors to avoid resource leaks in test runner
   hdb->mutex_.lock();

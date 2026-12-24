@@ -26,6 +26,20 @@ class WriteBuffer {
   void init(Gen *g, int i);
 };
 
+// A read of a record in progress, see Gen::begin_read().
+struct DataRead {
+  Index index;
+  void *buf{nullptr};
+  uint64_t start{0}, bytes{0};  // entire blocks, to read from disk
+  uint64_t total{0};            // Gen::total_ when it began
+  bool from_disk{false};
+  bool unverified{false};  // it may have been overwritten before a crash
+  bool ok{true}, hash_ok{true};
+  Data *data{nullptr};  // if not from_disk: null if it is gone, or BAD_DATA
+};
+
+bool add_hit(Data *d, uint64_t key, std::vector<HashDB::Extent> &hit);
+
 class Gen {
  public:
   Slice *slice_;
@@ -140,6 +154,13 @@ class Gen {
   int write_remove(uint64_t *key, int nkeys, Index *i);
   int read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit);
   Data *read_data(Index *i);
+  DataRead begin_read(Index *i);
+  void read_from_disk(DataRead &r);
+  void loaded(DataRead &r, bool ok);
+  Data *finish_read(DataRead &r);
+  Data *check_read(DataRead &r);
+  void begin_read(uint64_t key, std::vector<DataRead> &reads);
+  Data *end_read(DataRead &r, bool ok);
   WriteBuffer *get_buffer(int nkeys, uint64_t data_len);
 
   int find_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);

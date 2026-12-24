@@ -131,7 +131,7 @@ LIBS += -lm
 
 AUX_FILES = $(MODULE)/Makefile $(MODULE)/LICENSE $(MODULE)/README
 
-LIB_SRCS = hashdb.cc prime.cc slice.cc gen.cc
+LIB_SRCS = hashdb.cc prime.cc slice.cc gen.cc batch_reader.cc
 LIB_CSRCS = blake3.c blake3_portable.c blake3_dispatch.c
 
 # BLAKE3 selects the version for the CPU when it runs, from those for the architecture.

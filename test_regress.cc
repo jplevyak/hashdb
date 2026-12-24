@@ -1,6 +1,7 @@
 // Regression tests.  Each test runs in its own process and temporary directory, all in parallel, so that
 // crashes and hangs are reported as failures.  All are run as is, and again on an emulated drive with 4KB sectors.
 // Usage: test_regress [test name]...
+#include "batch_reader.h"
 #include "gen.h"
 #include "hdb.h"
 #include "slice.h"
@@ -94,6 +95,22 @@ extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   return r;
 }
 
+// The same for reads of many keys: call functions before the reads are submitted, and before the results are seen.
+static std::function<void()> before_submit, after_submit;
+
+extern "C" int hdb_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
+  auto call = [](std::function<void()> &f) {
+    auto g = std::move(f);
+    f = nullptr;
+    if (g) g();
+  };
+  bool reads = to_submit > 1;  // one is for the event
+  if (reads) call(before_submit);
+  int r = syscall(SYS_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0);
+  if (reads) call(after_submit);
+  return r;
+}
+
 static std::unique_ptr<HashDB> open_db(int data_per_index = 0, int options = 0, int slices = 1) {
   auto db = HashDB::create();
   if (data_per_index) db->init_data_per_index_ = data_per_index;
@@ -114,6 +131,32 @@ static int get(HashDB *db, uint64_t key, std::string *value = nullptr) {
   if (value && hits.size()) value->assign((char *)hits[0].data, hits[0].len);
   for (auto &h : hits) db->free_chunk(h.data);
   return r;
+}
+
+struct Result {
+  int calls = 0, result = -2;
+  std::vector<std::string> values;
+};
+
+// Read many keys and wait for all of the results.
+static std::vector<Result> get_many(HashDB *db, const std::vector<uint64_t> &keys) {
+  std::vector<Result> results(keys.size());
+  std::mutex m;
+  std::atomic<int> done{0};
+  CHECK(!db->read(keys, [&](size_t i, int r, Hits hits) {
+    std::lock_guard<std::mutex> lock(m);
+    results[i].calls++;
+    results[i].result = r;
+    for (auto &h : hits) {
+      results[i].values.emplace_back((char *)h.data, h.len);
+      db->free_chunk(h.data);
+    }
+    done++;
+  }));
+  while (done != (int)keys.size()) usleep(100);  // bounded by the alarm
+  std::lock_guard<std::mutex> lock(m);
+  for (auto &r : results) CHECK(r.calls == 1 && (r.result == 0) == (r.values.size() > 0));
+  return results;
 }
 
 static bool has(HashDB *db, uint64_t key, const std::string &expected) {
@@ -642,7 +685,37 @@ static void lost_stay_lost() {
 // A read returned a mix of the old and new data if this was overwritten while it was being read.
 //   0: the write is in progress when the read ends, 1: an entire pass is written during the read,
 //   2: the write is in progress when the read starts, and the read ends at the same position in the next pass
-static void overwritten_during_read() {
+// A read as done by BatchReader, but in two parts and with the function called between them.
+static int get_torn(Gen *g, uint64_t key, uint64_t position, std::function<void()> &during, std::string *value) {
+  Hits hits;
+  std::vector<DataRead> reads;
+  g->begin_read(key, reads);
+  for (auto &r : reads) {
+    if (!r.from_disk) {
+      CHECK(add_hit(r.data, key, hits));
+      continue;
+    }
+    int fd = g->slice_->fd_;
+    uint64_t first = SAFE_BLOCK_SIZE < r.bytes ? SAFE_BLOCK_SIZE : 0;
+    CHECK(pread(fd, r.buf, first, r.start) == (ssize_t)first);
+    if ((uint64_t)r.index.offset_ * ATOMIC_WRITE_SIZE == position) {
+      auto f = std::move(during);
+      during = nullptr;
+      f();
+    }
+    CHECK(pread(fd, (char *)r.buf + first, r.bytes - first, r.start + first) == (ssize_t)(r.bytes - first));
+    CHECK(add_hit(g->end_read(r, true), key, hits));
+  }
+  if (hits.empty()) return 1;
+  CHECK(hits.size() == 1);
+  value->assign((char *)hits[0].data, hits[0].len);
+  free(PTR_TO_DATA(hits[0].data));
+  return 0;
+}
+
+enum class ReadBy { One, Many, Torn };
+
+static void overwritten_during(std::function<void()> &during_read, ReadBy by) {
   for (int variant = 0; variant < 3; variant++) {
     auto db = HashDB::create();
     db->write_buffer_size_ = 256 << 10;
@@ -683,7 +756,16 @@ static void overwritten_during_read() {
       during_read = next_pass;
     }
     std::string r;
-    int res = get(db.get(), 1, &r);
+    int res;
+    if (by == ReadBy::Torn)
+      res = get_torn(g, 1, at, during_read, &r);
+    else if (by == ReadBy::Many) {
+      if (!((HDB *)db.get())->batch_reader_) return;  // not available
+      auto results = get_many(db.get(), {1});
+      res = results[0].result;
+      if (!res) r = results[0].values[0];
+    } else
+      res = get(db.get(), 1, &r);
     CHECK(res == 1 || (res == 0 && r == v));
     CHECK(!during_read || variant == 2);  // which may find it already overwritten
     during_read = nullptr;
@@ -870,6 +952,127 @@ static void too_large() {
   CHECK(!open_size(2048 * GB, 1 << 20, false));
 }
 
+static void overwritten_during_read() { overwritten_during(during_read, ReadBy::One); }
+static void overwritten_before_submit() { overwritten_during(before_submit, ReadBy::Many); }
+static void overwritten_after_submit() { overwritten_during(after_submit, ReadBy::Many); }
+static void overwritten_torn() {
+  std::function<void()> during;
+  overwritten_during(during, ReadBy::Torn);
+}
+
+static void read_many() {
+  for (int uring : {4, 1, 0}) {
+    for (int i = 0; i < 3; i++) mkdir(("s" + std::to_string(i)).c_str(), 0700);
+    auto open_slices = [&] {
+      auto db = HashDB::create();
+      db->init_data_per_index_ = 1024;
+      db->io_uring_threads_ = uring;
+      for (int i = 0; i < 3; i++) CHECK(!db->slice(("s" + std::to_string(i)).c_str(), SIZE));
+      CHECK(!db->open(HashDB::HDB_CHECK_HASH));
+      CHECK(uring || !((HDB *)db.get())->batch_reader_);
+      return db;
+    };
+    auto db = open_slices();
+    CHECK(!db->reinitialize());
+    auto key = [](uint64_t i) { return (i + 1) * 0x9E3779B97F4A7C15ull; };
+    auto value = [](uint64_t i) { return std::string(i % 100 == 7 ? 300000 : i * 37 % 6000, 'a' + i % 26); };
+    const int n = 5000;
+    std::vector<uint64_t> keys;
+    for (int i = 0; i < n; i++) {
+      if (i % 5) CHECK(!put(db.get(), key(i), value(i)));  // the others are missing
+      if (i % 7 == 1 && i % 5) CHECK(!put(db.get(), key(i), "second"));
+      keys.push_back(key(i));
+    }
+    keys.push_back(key(1));  // the same one again
+    for (int pass = 0; pass < 2; pass++) {
+      auto results = get_many(db.get(), keys);
+      for (int i = 0; i <= n; i++) {
+        int k = i < n ? i : 1;
+        auto &r = results[i];
+        CHECK(r.result == (k % 5 ? 0 : 1));
+        if (!(k % 5)) continue;
+        CHECK(r.values.size() == (k % 7 == 1 ? 2 : 1));
+        CHECK(std::count(r.values.begin(), r.values.end(), value(k)) == 1);
+      }
+      if (pass) break;
+      CHECK(!db->close());  // then again, all from disk
+      db = open_slices();
+    }
+    CHECK(!db->read(std::span<const uint64_t>(), [](size_t, int, Hits) { CHECK(false); }));
+    // Reads started by a callback, and close() completes all of them.  From several threads.
+    std::atomic<int> done{0};
+    auto count = [&](size_t, int r, Hits hits) {
+      CHECK(r >= 0);
+      for (auto &h : hits) db->free_chunk(h.data);
+      done++;
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; t++)
+      threads.emplace_back([&] {
+        for (int i = 0; i < 100; i++) CHECK(!db->read(std::span(keys).subspan(i, 10), count));
+      });
+    for (auto &t : threads) t.join();
+    if (uring && ((HDB *)db.get())->batch_reader_)
+      CHECK(!db->read(std::span(keys).first(1), [&](size_t i, int r, Hits hits) {
+        CHECK(!db->read(std::span(keys).first(1000), count));
+        count(i, r, hits);
+      }));
+    else
+      CHECK(!db->read(std::span(keys).first(1001), count));
+    CHECK(!db->close());
+    CHECK(done == 5001);
+    CHECK(db->read(keys, count) == -1);
+  }
+}
+
+static void read_many_errors() {
+  auto db = open_db(0, HashDB::HDB_CHECK_HASH);
+  CHECK(!put(db.get(), 1, "one", Mode::Flush) && !put(db.get(), 2, "two", Mode::Flush) && !db->close());
+  db = open_db(0, HashDB::HDB_CHECK_HASH);
+  int fd = ((HDB *)db.get())->slice_[0]->fd_, saved = dup(fd), bad = open("s0/hashdb.data", O_WRONLY);
+  CHECK(saved >= 0 && bad >= 0);
+  auto check = [&](int one, int two) {
+    auto r = get_many(db.get(), {1, 2, 3});
+    CHECK(r[0].result == one && r[1].result == two && r[2].result == 1);
+  };
+  check(0, 0);
+  // Only io_uring fails.
+  before_submit = [&] { CHECK(dup2(bad, fd) >= 0); };
+  after_submit = [&] { CHECK(dup2(saved, fd) >= 0); };
+  check(0, 0);
+  before_submit = after_submit = nullptr;
+  // All reads fail.
+  CHECK(dup2(bad, fd) >= 0);
+  check(-1, -1);
+  CHECK(dup2(saved, fd) >= 0);
+  check(0, 0);
+  // A bad hash.
+  Hits hits;
+  CHECK(!db->read(1, hits) && hits.size() == 1);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  off_t o = g->data_offset_ + (uint64_t)PTR_TO_DATA(hits[0].data)->offset_ * ATOMIC_WRITE_SIZE;
+  char *b = (char *)new_aligned(SAFE_BLOCK_SIZE);
+  off_t block = ROUND_DOWN(o, SAFE_BLOCK_SIZE);
+  CHECK(pread(fd, b, SAFE_BLOCK_SIZE, block) == SAFE_BLOCK_SIZE);
+  b[o - block + ((char *)hits[0].data - (char *)PTR_TO_DATA(hits[0].data))] ^= 1;
+  CHECK(pwrite(fd, b, SAFE_BLOCK_SIZE, block) == SAFE_BLOCK_SIZE);
+  delete_aligned(b);
+  db->free_chunk(hits[0].data);
+  check(-1, 0);
+  ::close(saved);
+  ::close(bad);
+  // Without io_uring, here as there are no more file descriptors.
+  db = HashDB::create();
+  CHECK(!db->slice("s0"));
+  rlimit limit;
+  CHECK(!getrlimit(RLIMIT_NOFILE, &limit));
+  int next = dup(0);
+  ::close(next);
+  limit.rlim_cur = next;
+  CHECK(!setrlimit(RLIMIT_NOFILE, &limit) && !db->open() && !((HDB *)db.get())->batch_reader_);
+  check(0, 0);
+}
+
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
     T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
@@ -879,6 +1082,8 @@ static const std::map<std::string, void (*)()> tests = {
     T(overwritten_during_read), T(smaller_size), T(reinitialize), T(reinitialize_concurrently),
     T(sector_sizes),      T(partly_filled_block), T(odd_buffer_size),
     T(read_before_overwrite), T(hashes), T(blake3_vectors), T(read_only), T(too_large),
+    T(read_many),         T(read_many_errors), T(overwritten_before_submit), T(overwritten_after_submit),
+    T(overwritten_torn),
 #undef T
 };
 

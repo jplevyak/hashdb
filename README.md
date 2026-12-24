@@ -94,6 +94,15 @@ If writing to disk fails, `Async` writes which have already returned may be lost
 ### More operations
 
 - **Several keys for one value:** `write(keys, nkeys, data, len)`. Removing the value removes it for all of its keys, and `get_keys()` lists them.
+- **Reading many keys:** `read(keys, callback)` is the fastest way for one thread to read a lot. It returns immediately, and calls the callback once for each key, from other threads and in any order. The callback must be quick, and must not block or wait for other reads. This uses io_uring on Linux 5.6 or later, and otherwise the thread pool, for example in containers which block io_uring.
+
+  ```cpp
+  std::vector<uint64_t> keys = {1, 2, 3};
+  db->read(keys, [&](size_t i, int result, std::vector<HashDB::Extent> hits) {
+    // the result for keys[i]
+    for (auto &hit : hits) db->free_chunk(hit.data);
+  });
+  ```
 - **Callbacks:** `read()`, `write()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` must stay valid until then.
 - **Building a value in place:** `write()` accepts a function which fills in the buffer, avoiding a copy.
 - **Clearing the database:** `reinitialize()`.
@@ -116,6 +125,7 @@ Set these on the `HashDB` before calling `open()`:
 | `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
 | `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |
 | `concurrency_` | 100 | Threads per slice for callbacks |
+| `io_uring_threads_` | 4 | Threads for reading many keys, 0 to use the thread pool instead |
 
 ## Tests
 

@@ -125,6 +125,7 @@ Recovery cost is proportional to the amount of data written since the last succe
 *   **Locking**:
     *   `HDB::mutex`: Protects global state (e.g., list of slices).
     *   `Gen::mutex`: Granular locking per Generation for index/log access. It is not held for disk I/O or for hashing: the hashes of the records in a write buffer are computed once it is full or being flushed, while the previous buffer may still be being written, and those of records read from disk are checked before taking the lock again. Records which are still in a write buffer have no hash.
+*   **Reading many keys** (`BatchReader`): the keys are queued in chunks for a few threads, each with an io_uring. These look up the keys, submit reads for up to 32 at a time, and call the callbacks. Reading a record is in the same three parts as for other reads: `begin_read()` with the lock, the I/O and checking the hash without it, and `finish_read()` with it again, which discards the data if it has been overwritten. If io_uring fails to read something it is read again with `pread()`. Each thread also polls an eventfd, which wakes it when there are new keys. The other callbacks use the thread pool, as those may block.
 *   **Sync Thread**: A background thread ([sync_main](hashdb.cc#139-152)) wakes up periodically to flush buffers and commit index changes to disk.
 
 ## BLAKE3
