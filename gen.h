@@ -15,6 +15,7 @@ class WriteBuffer {
   uint8_t *cur_{nullptr};
   uint8_t *end_{nullptr};
   int writing_{0};
+  std::atomic<uint32_t> copying_{0};  // records which are not complete, see Gen::reserve()
   uint32_t phase_{0}, committed_phase_{0}, next_phase_{0};
   uint64_t offset_{0}, next_offset_{0};
   uint64_t pad_position_{0};
@@ -27,24 +28,56 @@ class WriteBuffer {
   void init(Gen *g, int i);
 };
 
-// The sectors of the index with the same number modulo INDEX_LOCKS, and the lookaside for the keys in these.
-// Changing either needs both Gen::mutex_ and this mutex, so reading them needs only one of the two.
-// Take Gen::mutex_ first, and only one of these at a time.
-struct alignas(128) IndexShard {
+// For the sectors of the index with the same number modulo INDEX_LOCKS, and the lookaside for the keys in these.
+// Changing either needs both Gen::mutex_ and this mutex.  They can be read with one of the two, or with neither by
+// find_unlocked().  Take Gen::mutex_ first, and only one of these at a time.
+struct alignas(64) IndexShard {
   std::mutex mutex;
-  uint64_t locked_reads{0};  // lookups which needed the mutex, see Gen::find_unlocked()
-  LookasideCache lookaside;
+  uint64_t locked_reads{0};  // lookups which needed the mutex
 };
 
-// Entries found by a lookup without the mutex.  At most all of those in a bucket and in the overflow lists.
+// The number of threads which are reading from each write buffer.  In several parts so that threads do not share these.
+struct alignas(64) BufferPins {
+  std::atomic<uint32_t> n[WRITE_BUFFERS];
+};
+
+// The entries found for a key.  Those in the lookaside are first, and for these data is the record in the write buffer,
+// which is not reused until this is destroyed.
 struct FoundIndexes {
-  int n;
-  Index index[ELEMENTS_PER_BUCKET + FREELIST_SIZE];
+  // There is space in the index for all of those in the lookaside.
+  static const int MAX = 2 * (ELEMENTS_PER_BUCKET + FREELIST_SIZE);
+  int n{0};
+  Index index[MAX];
+  const Data *data[MAX];
   uint64_t committed;  // Gen::committed_ for these
+  std::atomic<uint32_t> *pin[WRITE_BUFFERS]{};
+
+  FoundIndexes() {}
+  FoundIndexes(const FoundIndexes &) = delete;
+  ~FoundIndexes() { unpin(); }
+  void add(const Index &i, const Data *d) {
+    assert(n < MAX);
+    index[n] = i;
+    data[n++] = d;
+  }
+  void unpin() {
+    for (auto &p : pin)
+      if (p) {
+        p->fetch_sub(1, std::memory_order_release);
+        p = nullptr;
+      }
+  }
+};
+
+// Space in a write buffer for a record, see Gen::reserve().
+struct Reservation {
+  WriteBuffer *buffer;
+  Data *data;
+  uint64_t serial;  // following that of the record
 };
 
 #define SECTOR_CHANGE (1ull << 32)
-#define SECTOR_PENDING (SECTOR_CHANGE - 1)
+#define SECTOR_LOOKASIDE (SECTOR_CHANGE - 1)
 
 // To change a sector of the index, or the lookaside for the keys of that.  Needs Gen::mutex_.
 class SectorWriter {
@@ -94,8 +127,9 @@ class Gen {
   // Read only, as entries are read without a lock: change them with set_index() and set_next().
   const Index *index(int e) { return &((const Index *)raw_index_)[e]; }
   // For each sector of the index: SECTOR_CHANGE * the number of times that a change to it began or ended, so odd during
-  // one, plus the number of entries in the lookaside for its keys.  See SectorWriter and find_unlocked().
+  // one, plus the number of the first node in the lookaside for its keys.  See SectorWriter and find_unlocked().
   std::unique_ptr<std::atomic<uint64_t>[]> sector_state_;
+  LookasideNode *lookaside_{nullptr};
   uint8_t *index_dirty_marks_{nullptr};
   uint8_t *sync_buffer_{nullptr};
   void dirty_sector(int s) { index_dirty_marks_[s / (INDEX_BYTES_PER_PART / ATOMIC_WRITE_SIZE)] = 1; }
@@ -105,6 +139,9 @@ class Gen {
   // From here on changed often, so not in the same cache line as the above which every read uses.
   alignas(128) WriteBuffer lbuf_[LOG_BUFFERS];
   WriteBuffer wbuf_[WRITE_BUFFERS];
+  uint64_t lookaside_free_{0};    // list of nodes which have been used
+  uint64_t lookaside_unused_{1};  // the first which has never been used
+  uint64_t lookaside_count_{0};
   uint32_t cur_log_{0};
   uint32_t cur_write_{0};
   uint64_t log_position_{0};
@@ -136,6 +173,7 @@ class Gen {
   alignas(128) std::atomic<uint64_t> submitted_{0};
   std::atomic<uint64_t> committed_{0};
   IndexShard shard_[INDEX_LOCKS];
+  BufferPins pins_[PIN_SLOTS]{};
 
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
@@ -194,8 +232,13 @@ class Gen {
 
   int read(uint64_t key, std::vector<HashDB::Extent> &hit);
   int next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit);
-  int write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer);
-  int write_remove(uint64_t *key, int nkeys, Index *i);
+  // Writing a record is in two parts, so that the lock is not held while copying and hashing the value.  First, with the
+  // lock, reserve space for it and add the entries for the keys.  Second, without the lock, complete it.  This must always
+  // be done, as the buffer is not written to disk until then.
+  int reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r);
+  void complete(const Reservation &r, uint64_t value_len, const HashDB::SerializeFn &serializer);
+  int reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r);
+  void complete(const Reservation &r);
   Data *read_data(const Index *i);
   DataRead begin_read(const Index *i);
   DataRead begin_buffer_read(const Index &i, const Data *d);
@@ -208,9 +251,15 @@ class Gen {
   template <typename F>
   bool find_unlocked(uint64_t key, FoundIndexes &found, F &&step);
   template <typename F>
+  void find(uint64_t key, FoundIndexes &found, F &&step);
+  void find_locked(uint64_t key, FoundIndexes &found);
+  void drop_incomplete(FoundIndexes &found);
+  void pin(FoundIndexes &found);
+  void wait_for_readers(const WriteBuffer &b);
+  void wait_for_writers(WriteBuffer &b);
+  template <typename F>
   void begin_read(uint64_t key, std::vector<DataRead> &reads, F &&step);
   void begin_read(uint64_t key, std::vector<DataRead> &reads);
-  void begin_locked_read(uint64_t key, std::vector<DataRead> &reads);
   bool might_exist(uint64_t key);
   Data *end_read(DataRead &r, bool ok);
   WriteBuffer *get_buffer(int nkeys, uint64_t data_len);
@@ -249,9 +298,6 @@ class Gen {
   void set_freelist_present(int s, int n) { set_next(sector_to_first_element(s) + 2, n); }
   void set_freelist_head(int s, int n) { set_next(sector_to_first_element(s) + 3, n); }
   void set_element(int e, uint64_t key, bool phase, uint32_t size, uint32_t offset);
-  void add_pending(uint64_t key, int n);
-  template <typename F>
-  void find_indexes(uint64_t key, F &&found);
   void delete_collision(uint64_t key);
   void init_sector(int s);
   int delete_bucket_element(int e, int b);
@@ -279,24 +325,66 @@ class Gen {
   Gen(Slice *aslice, int aigen = 0);
 };
 
-// Find the entries for a key in the index without a mutex.  Returns false if that is needed: there are entries for the
-// sector in the lookaside, or it is being changed.
+// An entry in the index, a sector_state_ or part of a LookasideNode, see SectorWriter.
+static inline uint64_t load_acquire(const uint64_t &x) { return __atomic_load_n(&x, __ATOMIC_ACQUIRE); }
+static inline void store_release(uint64_t &x, uint64_t v) { __atomic_store_n(&x, v, __ATOMIC_RELEASE); }
+
+// Prevent the buffers with the data which was found from being reused.  This may be too late, so check afterwards that the
+// entries are still in the lookaside.  Either that finds that they are not, or wait_for_readers() finds this.
+inline void Gen::pin(FoundIndexes &found) {
+  static std::atomic<unsigned> threads{0};
+  thread_local const unsigned slot = threads++ % PIN_SLOTS;
+  bool any = false;
+  for (int i = 0; i < found.n && found.data[i]; i++)
+    for (int b = 0; b < WRITE_BUFFERS; b++)
+      if (!found.pin[b] && (uint8_t *)found.data[i] >= wbuf_[b].start_ && (uint8_t *)found.data[i] < wbuf_[b].end_) {
+        found.pin[b] = &pins_[slot].n[b];
+        found.pin[b]->fetch_add(1, std::memory_order_relaxed);
+        any = true;
+      }
+  if (any) std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+// Find the entries for a key without a mutex.  Returns false if that is needed: the sector is being changed, or there are
+// many entries in the lookaside.
 template <typename F>
 inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
+  const int MAX_NODES = 64, MAX_REMOVED = 16;
   const int b = key_to_bucket(key), s = bucket_to_sector(b);
   const uint16_t tag = KEY2TAG(key);
   const std::atomic<uint64_t> &state = sector_state_[s];
-  auto load = [&](int e) {
-    return std::bit_cast<Index>(__atomic_load_n(&((const uint64_t *)raw_index_)[e], __ATOMIC_ACQUIRE));
-  };
+  Index removed[MAX_REMOVED];
+  int nremoved;
+  auto load = [&](int e) { return std::bit_cast<Index>(load_acquire(((const uint64_t *)raw_index_)[e])); };
   auto check = [&](const Index &i) {
-    if (i.tag_ == tag && i.size_) found.index[found.n++] = i;
+    if (i.tag_ != tag || !i.size_) return;
+    for (int r = 0; r < nremoved; r++)
+      if (removed[r].offset_ == i.offset_ && removed[r].phase_ == i.phase_) return;
+    found.add(i, nullptr);
   };
   for (int tries = 0; tries < 4; tries++) {
     const uint64_t before = state.load(std::memory_order_acquire);
-    if (before & (SECTOR_CHANGE | SECTOR_PENDING)) return false;  // with the mutex waits for the change
+    if (before & SECTOR_CHANGE) return false;  // with the mutex waits for the change
     step(0);
-    found.n = 0;
+    found.n = nremoved = 0;
+    // The links may be changing, here and below, so do not rely on these ending.  They are always to a valid node.
+    int nodes = 0;
+    for (uint64_t n = before & SECTOR_LOOKASIDE; n;) {
+      const LookasideNode &node = lookaside_[n];
+      if (++nodes > MAX_NODES) return false;
+      if (load_acquire(node.key) == key) {
+        const Index i = std::bit_cast<Index>(load_acquire(node.index));
+        const Data *d = (const Data *)load_acquire(node.data);
+        if (i.next_ || !d) {
+          if (nremoved == MAX_REMOVED) return false;
+          removed[nremoved++] = i;
+        } else {
+          if (found.n == FoundIndexes::MAX / 2) return false;
+          found.add(i, d);
+        }
+      }
+      n = load_acquire(node.next);
+    }
     const int first = bucket_to_first_element(b);
     const Index i0 = load(first), i1 = load(first + 1);  // these have the head of the overflow list
     check(i0);
@@ -304,8 +392,7 @@ inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
     for (int e = first + 2; e < first + BUCKET_SIZE; e++) check(load(e));
     step(1);
     if (i0.next_)
-      // The links may be changing, so do not rely on these ending.  They can not leave the sector.
-      for (int n = i1.next_, last = -1, steps = 0; n != last && steps < FREELIST_SIZE; steps++) {
+      for (int n = i1.next_, last = -1, steps = 0; n != last && steps < FREELIST_SIZE; steps++) {  // within the sector
         const Index i = load(overflow_element(s, n));
         check(i);
         last = n;
@@ -313,22 +400,42 @@ inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
       }
     // Before checking the state: a pass is only started once the sectors have been cleaned, see set_committed().
     found.committed = committed_.load(std::memory_order_acquire);
+    if (found.n && found.data[0]) pin(found);
     step(2);
-    if (state.load(std::memory_order_relaxed) == before) return true;
+    if (state.load(std::memory_order_relaxed) == before) {
+      if (found.n && found.data[0]) drop_incomplete(found);
+      return true;
+    }
+    found.unpin();
   }
   return false;
+}
+
+// Find the entries for a key, without the lock.
+template <typename F>
+inline void Gen::find(uint64_t key, FoundIndexes &found, F &&step) {
+  if (find_unlocked(key, found, step)) return;
+  IndexShard &shard = key_shard(key);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  shard.locked_reads++;
+  find_locked(key, found);
+  pin(found);  // with the mutex the entries are still there
+  drop_incomplete(found);
 }
 
 // Begin all the reads for a key, without the lock.
 template <typename F>
 inline void Gen::begin_read(uint64_t key, std::vector<DataRead> &reads, F &&step) {
-  size_t first = reads.size();
   FoundIndexes found;
-  if (find_unlocked(key, found, step)) {
-    step(3);
-    for (int i = 0; i < found.n; i++) reads.push_back(begin_disk_read(found.index[i], found.committed));
-  } else
-    begin_locked_read(key, reads);
-  for (; first < reads.size(); first++)
-    if (reads[first].from_disk) reads[first].buf = new_aligned(reads[first].bytes);
+  find(key, found, step);
+  step(3);
+  for (int i = 0; i < found.n; i++) {
+    if (found.data[i])
+      reads.push_back(begin_buffer_read(found.index[i], found.data[i]));
+    else
+      reads.push_back(begin_disk_read(found.index[i], found.committed));
+  }
+  found.unpin();
+  for (auto &r : reads)
+    if (r.from_disk && !r.buf) r.buf = new_aligned(r.bytes);
 }

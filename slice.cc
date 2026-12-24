@@ -163,14 +163,16 @@ int Slice::might_exist(uint64_t key) {
 
 int Slice::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer, HashDB::SyncMode mode) {
   Gen *g = gen_[0].get();
-  std::unique_lock<std::mutex> lock(g->mutex_);
-  int res = g->write(key, nkeys, value_len, serializer);
-  if (!res) {
-    // Flush writes immediately, Sync may wait for a concurrent write to complete
-    if (mode != HashDB::SyncMode::Async)
-      res = g->sync_upto(g->header_->write_serial_, mode == HashDB::SyncMode::Sync ? hdb_->sync_wait_msec_ : 0);
+  Reservation r;
+  {
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    if (g->reserve(key, nkeys, value_len, &r)) return -1;
   }
-  return res;
+  g->complete(r, value_len, serializer);
+  if (mode == HashDB::SyncMode::Async) return 0;
+  // Flush writes immediately, Sync may wait for a concurrent write to complete
+  std::lock_guard<std::mutex> lock(g->mutex_);
+  return g->sync_upto(r.serial, mode == HashDB::SyncMode::Sync ? hdb_->sync_wait_msec_ : 0);
 }
 
 int Slice::verify() {

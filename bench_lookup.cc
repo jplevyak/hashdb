@@ -1,6 +1,6 @@
 // How lookups scale with threads, see LOCKFREE.md.  Uses files in the current directory, and removes them.
 //   bench_lookup                                     a table of the common cases, takes about 15 seconds
-//   bench_lookup <mode> <readers> [writers] [slices]
+//   bench_lookup <mode> <readers> [writers] [slices] [bytes written by each write]
 // Modes:
 //   miss      keys which do not exist, needs no disk
 //   buffered  values which are still in a write buffer, needs no disk
@@ -40,14 +40,14 @@ static void die(const char *s) {
   exit(1);
 }
 
-static void run(const std::string &mode, int readers, int writers, int slices) {
+static void run(const std::string &mode, int readers, int writers, int slices, int bytes = 4000) {
   const bool miss = mode == "miss", disk = mode == "disk";
   if (!miss && !disk && mode != "buffered") die("the mode must be miss, buffered or disk");
-  if (readers < 0 || writers < 0 || slices < 1) die("bad argument");
+  if (readers < 0 || writers < 0 || slices < 1 || bytes < 0) die("bad argument");
   if (writers && mode == "buffered") die("writers would replace the values in the buffers");
   std::vector<std::string> files;
   auto db = HashDB::create();
-  db->init_data_per_index_ = 2048;
+  db->init_data_per_index_ = bytes < 1000 ? 256 : 2048;  // enough that it does not fill up with small values
   for (int i = 0; i < slices; i++) {
     files.push_back("bench_lookup." + std::to_string(getpid()) + "." + std::to_string(i));
     if (db->slice(files.back().c_str(), 512 << 20)) die("unable to create a file");
@@ -55,7 +55,7 @@ static void run(const std::string &mode, int readers, int writers, int slices) {
   if (db->open()) die("unable to open");
 
   const uint64_t keys = miss ? 100000 : disk ? 50000 : 1000;
-  const std::string value(disk ? 4000 : 100, 'v'), other(4000, 'w');
+  const std::string value(disk ? 4000 : 100, 'v'), other(bytes, 'w');
   for (uint64_t i = 0; i < keys; i++)
     if (db->write(key(i), (void *)value.data(), value.size())) die("unable to write");
   if (mode != "buffered" && db->write(1, (void *)"x", 1, Mode::Flush)) die("unable to flush");
@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
   printf("mode      readers  writers  slices  K lookups/s  cores   writes/s\n");
   if (argc > 1) {
     auto arg = [&](int i, int otherwise) { return i < argc ? atoi(argv[i]) : otherwise; };
-    run(argv[1], arg(2, 1), arg(3, 0), arg(4, 1));
+    run(argv[1], arg(2, 1), arg(3, 0), arg(4, 1), arg(5, 4000));
     return 0;
   }
   const int max = std::max(1u, std::thread::hardware_concurrency());

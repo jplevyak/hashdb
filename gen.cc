@@ -23,6 +23,7 @@
 #include <cstring>
 #include <chrono>
 #include <limits>
+#include <thread>
 
 inline HDB *Gen::hdb() { return slice_->hdb_; }
 
@@ -317,16 +318,16 @@ void Gen::init_index() {
   memset(index_dirty_marks_, 1, index_parts_);
   pending_inserts_.clear();
   for (int i = 0; i < INDEX_LOCKS; i++) {
-    // Those with entries in the lookaside are only read with the mutex, till this has done all of them.
     std::lock_guard<std::mutex> lock(shard_[i].mutex);
-    shard_[i].lookaside.clear();
     for (int s = i; s < sectors(); s += INDEX_LOCKS) init_sector(s);
   }
+  lookaside_free_ = lookaside_count_ = 0;
+  lookaside_unused_ = 1;
 }
 
-// Call with the mutex of the shard, and after clearing the lookaside.
+// Call with the mutex of the shard.
 void Gen::init_sector(int s) {
-  uint64_t state = sector_state_[s] & ~SECTOR_PENDING;
+  uint64_t state = sector_state_[s] & ~SECTOR_LOOKASIDE;
   sector_state_[s].store(state + SECTOR_CHANGE, std::memory_order_relaxed);
   int first = sector_to_first_element(s);
   for (int e = first; e < first + ELEMENTS_PER_SECTOR; e++) set_index(e, Index(0, 0, 0, 0, 0));
@@ -361,6 +362,7 @@ int Gen::reinit() {
     return fsyncing_ || syncing_ || log_writing_;
   };
   while (busy()) wait();
+  for (auto &b : wbuf_) wait_for_writers(b);  // which do not need the lock
   // The lock is released while writing the index, make writers wait.
   for (auto &b : wbuf_) b.writing_ = 1;
   for (auto &b : lbuf_) b.writing_ = 1;
@@ -370,6 +372,7 @@ int Gen::reinit() {
   // Skip at least one entire pass, as reads in progress are of data which is gone.  Only after the index was cleared,
   // as the old entries would seem to be for the pass which was skipped.
   init_committed((submitted_ / data_size_ + 3) & ~1ull);
+  for (auto &b : wbuf_) wait_for_readers(b);
   reset_buffers();
   int r = checkpoint();
   for (auto &b : wbuf_) b.writing_ = 0;
@@ -411,15 +414,6 @@ static bool verify_data_hash(Data *d) {
   uint8_t hash[BLAKE3_OUT_LEN];
   hash_data(d, hash);
   return !memcmp(hash, d->hash_, BLAKE3_OUT_LEN);
-}
-
-// Set the hashes of the records in a buffer.
-static void hash_buffer(uint8_t *start, uint8_t *end) {
-  for (uint8_t *b = start; b < end;) {
-    Data *d = (Data *)b;
-    if (!d->padding_) hash_data(d, d->hash_);
-    b += size_to_length(d->size_);
-  }
 }
 
 static void hash_log(LogHeader *h, uint8_t *hash) {
@@ -580,6 +574,10 @@ int Gen::open() {
     b.start_ = (uint8_t *)new_aligned(hdb()->write_buffer_size_);
     b.end_ = b.start_ + hdb()->write_buffer_size_;
   }
+  // Each entry is for one of the keys of a record which is in a write buffer.  Memory is only used once these are.
+  lookaside_ = (LookasideNode *)calloc(WRITE_BUFFERS * (hdb()->write_buffer_size_ / sizeof(KeyChain)) + 1,
+                                       sizeof(LookasideNode));
+  assert(lookaside_);
   // Drop the entries for writes which were lost, before moving the position past any of these.
   init_committed();
   for (int s = 0; s < sectors(); s++) {
@@ -803,7 +801,8 @@ void Gen::free() {
   free_header();
   free_index();
   free_bufs();
-  for (auto &s : shard_) s.lookaside.clear();
+  ::free(lookaside_);
+  lookaside_ = nullptr;
   pending_inserts_.clear();
 }
 
@@ -876,6 +875,19 @@ static int write_padding(WriteBuffer *b) {
   return res;
 }
 
+// Wait till all of the records in a buffer are complete.  These do not need the lock.
+void Gen::wait_for_writers(WriteBuffer &b) {
+  while (uint32_t n = b.copying_.load(std::memory_order_acquire)) b.copying_.wait(n);
+}
+
+// Wait till nothing is being read from a buffer, after having removed the entries for it from the lookaside.  See pin().
+// Reads do not wait for anything with a buffer pinned.
+void Gen::wait_for_readers(const WriteBuffer &b) {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  for (auto &p : pins_)
+    while (p.n[&b - wbuf_].load(std::memory_order_acquire)) std::this_thread::yield();
+}
+
 static void *do_write_buffer(WriteBuffer *b) {
   Gen *g = b->gen_;
 #ifdef HELGRIND
@@ -905,6 +917,10 @@ static void *do_write_buffer(WriteBuffer *b) {
     g->commit_buffer(b->start_, b->cur_);
   else
     g->discard_buffer(b->start_, b->cur_);
+  // There are now no entries in the lookaside for it.
+  g->mutex_.unlock();
+  g->wait_for_readers(*b);
+  g->mutex_.lock();
   b->cur_ = b->start_;
   b->offset_ = b->next_offset_;
   b->phase_ = b->next_phase_;
@@ -960,11 +976,13 @@ void Gen::write_buffer(int force_wrap) {
     n.offset_ = data_offset_ + header_->write_position_;
     n.phase_ = header_->phase_;
   }
-  // Without the lock, so that others can fill the next buffer.  This one is not changed by anything else while
-  // writing_ is set, and readers do not use the hashes.  The previous one may still be being written.
-  mutex_.unlock();
-  hash_buffer(w.start_, w.cur_);
-  mutex_.lock();
+  // Others can fill the next buffer meanwhile.  No more records are added to this one while writing_ is set.  The
+  // previous one may still be being written.
+  if (w.copying_.load(std::memory_order_acquire)) {
+    mutex_.unlock();
+    wait_for_writers(w);
+    mutex_.lock();
+  }
   while (p.writing_ && p.sequence_ < w.sequence_) wait();  // written and committed in order
   // Recovery starts from the header on disk, so the data from there on must not be overwritten.  That header is up
   // to two cycles behind, so complete several cycles in each pass over the data area.
@@ -1037,20 +1055,14 @@ void Gen::write_log_buffer() {
 }
 
 // Changing a sector.  Readers which do not have the mutex load its state, the entries and then the state again, and use
-// the entries only if it is the same.  Each of these entries is stored with release and loaded with acquire, so a reader
-// which gets one from a change also finds that the state is no longer the same.
+// the entries only if it is the same.  Each of the entries, in the index and in the lookaside, is stored with release and
+// loaded with acquire, so a reader which gets one from a change also finds that the state is no longer the same.
 SectorWriter::SectorWriter(Gen *g, int sector) : lock_(g->sector_shard(sector).mutex), state_(g->sector_state_[sector]) {
   state_.store(state_.load(std::memory_order_relaxed) + SECTOR_CHANGE, std::memory_order_relaxed);
 }
 
 SectorWriter::~SectorWriter() {
   state_.store(state_.load(std::memory_order_relaxed) + SECTOR_CHANGE, std::memory_order_release);
-}
-
-void Gen::add_pending(uint64_t key, int n) {
-  auto &state = sector_state_[key_to_sector(key)];
-  assert(state.load(std::memory_order_relaxed) & SECTOR_CHANGE);
-  state.store(state.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
 }
 
 int Gen::delete_bucket_element(int e, int b) {
@@ -1174,6 +1186,11 @@ int Gen::check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recove
   return 0;
 }
 
+// A write for which the function for the value failed: the record was changed to one which removes itself, see complete().
+static bool is_cancelled(Data *d, const Index &removed) {
+  return removed.offset_ == d->offset_ && removed.phase_ == d->phase_;
+}
+
 void Gen::commit_data(Data *d, int recovery) {
   for (uint32_t i = 0; i < d->nkeys_; i++) {
     // Move it from the lookaside to the index at once, so that a reader does not miss it.
@@ -1181,7 +1198,10 @@ void Gen::commit_data(Data *d, int recovery) {
     if (d->remove_) {
       Index index;
       memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));  // may be unaligned
-      if (recovery || delete_lookaside(d->chain_[i].key_, &index))
+      if (is_cancelled(d, index)) {
+        index.next_ = 0;
+        if (!recovery) delete_lookaside(d->chain_[i].key_, &index);
+      } else if (recovery || delete_lookaside(d->chain_[i].key_, &index))
         delete_key(d->chain_[i].key_, index.phase_, index.size_, index.offset_);
     } else {
       Index index(d->offset_, KEY2TAG(d->chain_[i].key_), d->size_, 0, d->phase_);
@@ -1228,6 +1248,7 @@ void Gen::discard_buffer(uint8_t *start, uint8_t *end) {
     Data *d = (Data *)b;
     Index index(d->offset_, 0, d->size_, 0, d->phase_);
     if (d->remove_) memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));
+    if (d->remove_ && is_cancelled(d, index)) index.next_ = 0;
     for (uint32_t i = 0; i < d->nkeys_; i++) {
       SectorWriter w(this, key_to_sector(d->chain_[i].key_));
       delete_lookaside(d->chain_[i].key_, &index);
@@ -1433,15 +1454,50 @@ int Gen::check_index_space(uint64_t *key, int nkeys) {
 }
 
 void Gen::insert_lookaside(uint64_t key, Index *i, const Data *d) {
-  key_shard(key).lookaside.put(key, *i, d);
-  add_pending(key, 1);
+  auto &state = sector_state_[key_to_sector(key)];
+  uint64_t s = state.load(std::memory_order_relaxed), n = lookaside_free_;
+  assert(s & SECTOR_CHANGE);
+  if (n)
+    lookaside_free_ = lookaside_[n].next;
+  else
+    n = lookaside_unused_++;
+  assert(n <= WRITE_BUFFERS * (hdb()->write_buffer_size_ / sizeof(KeyChain)));
+  lookaside_count_++;
+  store_release(lookaside_[n].key, key);
+  store_release(lookaside_[n].index, std::bit_cast<uint64_t>(*i));
+  store_release(lookaside_[n].data, (uint64_t)d);
+  store_release(lookaside_[n].next, 0);
+  uint64_t last = s & SECTOR_LOOKASIDE;
+  if (!last)
+    state.store(s + n, std::memory_order_relaxed);
+  else {
+    while (lookaside_[last].next) last = lookaside_[last].next;
+    store_release(lookaside_[last].next, n);
+  }
   if (!i->next_) pending_inserts_[key_to_bucket(key)]++;
   debug_log_it(key, i, DEBUG_LOG_INSERT_LA);
 }
 
 int Gen::delete_lookaside(uint64_t key, Index *i) {
-  int r = key_shard(key).lookaside.del(key, *i);
-  if (r) add_pending(key, -1);
+  auto &state = sector_state_[key_to_sector(key)];
+  uint64_t s = state.load(std::memory_order_relaxed), last = 0, n = s & SECTOR_LOOKASIDE;
+  assert(s & SECTOR_CHANGE);
+  for (; n; last = n, n = lookaside_[n].next) {
+    Index l = std::bit_cast<Index>(lookaside_[n].index);
+    // The size is not compared as it will mismatch on removes.
+    if (lookaside_[n].key == key && l.offset_ == i->offset_ && l.next_ == i->next_ && l.phase_ == i->phase_) break;
+  }
+  int r = n != 0;
+  if (r) {
+    uint64_t next = lookaside_[n].next;
+    if (last)
+      store_release(lookaside_[last].next, next);
+    else
+      state.store((s & ~SECTOR_LOOKASIDE) + next, std::memory_order_relaxed);
+    store_release(lookaside_[n].next, lookaside_free_);
+    lookaside_free_ = n;
+    lookaside_count_--;
+  }
   if (r && !i->next_) {
     auto it = pending_inserts_.find(key_to_bucket(key));
     if (!--it->second) pending_inserts_.erase(it);
@@ -1450,116 +1506,144 @@ int Gen::delete_lookaside(uint64_t key, Index *i) {
   return r;
 }
 
-int Gen::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer) {
-  if (io_error_ || hdb()->read_only_) return -1;
-  uint64_t len = value_len;
-  uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
-  uint32_t size = length_to_size(len + hsize);
-  uint64_t l = size_to_length(size);
-  WriteBuffer *b = get_buffer(nkeys, l);
-  debug_log_it(*key, 0, DEBUG_LOG_WRITE);
-  if (!b) return -1;
-  if (io_error_) return -1;  // may have failed while waiting for the buffer
-  if (check_index_space(key, nkeys)) return -1;
+// Add the header and keys of a record to the current buffer.  Readers do not use it until complete() sets the magic.
+static Data *add_record(Gen *g, WriteBuffer *b, uint64_t *key, int nkeys, uint32_t size) {
   Data *d = (Data *)b->cur_;
-  d->magic_ = DATA_MAGIC;
-  d->write_serial_ = header_->write_serial_++;
-  uint32_t o = (b->offset_ + (b->cur_ - b->start_) - data_offset_) / ATOMIC_WRITE_SIZE;
-  d->slice_ = slice_->islice_;
-  d->gen_ = igen_;
+  __atomic_store_n(&d->magic_, 0, __ATOMIC_RELAXED);
+  d->write_serial_ = g->header_->write_serial_++;
+  d->slice_ = g->slice_->islice_;
+  d->gen_ = g->igen_;
   d->reserved1_ = 0;
-  d->offset_ = o;
+  d->offset_ = (b->offset_ + (b->cur_ - b->start_) - g->data_offset_) / ATOMIC_WRITE_SIZE;
   ((&d->offset_)[1]) = 0;  // clear flags
-  d->remove_ = 0;          // Initialize remove flag!
   d->phase_ = b->phase_;
+  d->size_ = size;
   d->nkeys_ = nkeys;
   memset((void *)d->chain_, 0, nkeys * sizeof(KeyChain));
   for (int i = 0; i < nkeys; i++) d->chain_[i].key_ = key[i];
   DATA_TO_FOOTER(d)->nkeys_ = nkeys;
-  char *target = (char *)(b->cur_ + hsize);
-  std::span<uint8_t> s((uint8_t *)target, len);
-  uint64_t actual_len = serializer(s);
-  if (l != actual_len + hsize) memset(target + actual_len, 0, l - (actual_len + hsize));
-  d->length_ = actual_len;
-  d->size_ = size;
-  if (hdb()->chain_collisions_) chain_keys_for_write(d);  // before the hash, which covers the chain
+  b->copying_.fetch_add(1, std::memory_order_relaxed);
+  b->cur_ += size_to_length(size);
+  return d;
+}
 
+int Gen::reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r) {
+  if (io_error_ || hdb()->read_only_) return -1;
+  uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
+  uint32_t size = length_to_size(std::max<uint64_t>(value_len, sizeof(Index)) + hsize);  // see cancel()
+  WriteBuffer *b = get_buffer(nkeys, size_to_length(size));
+  debug_log_it(*key, 0, DEBUG_LOG_WRITE);
+  if (!b) return -1;
+  if (io_error_) return -1;  // may have failed while waiting for the buffer
+  if (check_index_space(key, nkeys)) return -1;
+  Data *d = add_record(this, b, key, nkeys, size);
+  if (hdb()->chain_collisions_) chain_keys_for_write(d);
   Index index(d->offset_, KEY2TAG(*key), d->size_, 0, d->phase_);
-  b->cur_ += l;
   insert_log(key, nkeys, &index);
   for (int i = 0; i < nkeys; i++) {
     SectorWriter w(this, key_to_sector(key[i]));
     insert_lookaside(key[i], &index, d);
   }
+  *r = {b, d, d->write_serial_ + 1};
   return 0;
 }
 
-// Call found(index, data) for each entry for the key, those in the lookaside first and for these with the data in the
-// write buffer.  Call with the lock or the mutex of the shard.
-template <typename F>
-void Gen::find_indexes(uint64_t key, F &&found) {
+// Change a record to one which removes itself, there is always space for that.  See commit_data().
+static uint64_t cancel(Data *d) {
+  Index index(d->offset_, 0, d->size_, 1, d->phase_);
+  d->remove_ = 1;
+  memcpy(DATA_TO_PTR(d), (void *)&index, sizeof(index));  // may be unaligned
+  return sizeof(index);
+}
+
+void Gen::complete(const Reservation &r, uint64_t value_len, const HashDB::SerializeFn &serializer) {
+  Data *d = r.data;
+  uint8_t *target = (uint8_t *)DATA_TO_PTR(d), *end = (uint8_t *)d + size_to_length(d->size_);
+  std::exception_ptr error;
+  try {
+    d->length_ = serializer(std::span<uint8_t>(target, value_len));
+  } catch (...) {
+    d->length_ = cancel(d);
+    error = std::current_exception();
+  }
+  if (target + d->length_ < end) memset(target + d->length_, 0, end - (target + d->length_));
+  complete(r);
+  if (error) std::rethrow_exception(error);
+}
+
+void Gen::complete(const Reservation &r) {
+  // From here on it can be read, other than the hash.
+  __atomic_store_n(&r.data->magic_, DATA_MAGIC, __ATOMIC_RELEASE);
+  hash_data(r.data, r.data->hash_);
+  // From here on the buffer can be written and reused.
+  if (r.buffer->copying_.fetch_sub(1, std::memory_order_release) == 1) r.buffer->copying_.notify_all();
+}
+
+// With the lock or the mutex of the shard.
+void Gen::find_locked(uint64_t key, FoundIndexes &found) {
   int b = key_to_bucket(key);
   uint16_t tag = KEY2TAG(key);
-  const std::vector<LookasideEntry> *la = key_shard(key).lookaside.find(key);
-  if (la) {
-    bool any = false;
-    for (auto &l : *la)
-      if (!l.index.next_) {
-        any = true;
-        found(l.index, l.data);
-      }
-    if (any && hdb()->chain_collisions_) return;
-  }
+  const uint64_t nodes = sector_state_[bucket_to_sector(b)].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE;
+  auto lookaside = [&](auto &&f) {
+    for (uint64_t n = nodes; n; n = lookaside_[n].next)
+      if (lookaside_[n].key == key) f(std::bit_cast<Index>(lookaside_[n].index), (const Data *)lookaside_[n].data);
+  };
+  found.n = 0;
+  lookaside([&](const Index &i, const Data *d) {
+    if (d) found.add(i, d);
+  });
   auto check = [&](const Index &i) {
     if (i.tag_ != tag || !i.size_) return;
-    if (la)
-      for (auto &l : *la)  // removed?
-        if (l.index.next_ && l.index.offset_ == i.offset_ && l.index.phase_ == i.phase_) return;
-    found(i, nullptr);
+    bool removed = false;
+    lookaside([&](const Index &l, const Data *d) {
+      removed = removed || (!d && l.offset_ == i.offset_ && l.phase_ == i.phase_);
+    });
+    if (!removed) found.add(i, nullptr);
   };
   foreach_contiguous_element(this, e, b, tmp) check(*index(e));
   foreach_overflow_element(this, e, b, tmp) check(*index(e));
+  found.committed = committed_;
+}
+
+// Drop those for which write() has not returned as the value is still being copied, or which failed.  With
+// chain_collisions_ the others in the write buffers replace those on disk.  The buffers must be pinned.
+void Gen::drop_incomplete(FoundIndexes &found) {
+  int n = 0;
+  for (int i = 0; i < found.n; i++) {
+    const Data *d = found.data[i];
+    if (d && (__atomic_load_n(&d->magic_, __ATOMIC_ACQUIRE) != DATA_MAGIC || d->remove_)) continue;
+    if (!d && n && found.data[0] && hdb()->chain_collisions_) break;
+    found.index[n] = found.index[i];
+    found.data[n++] = d;
+  }
+  found.n = n;
 }
 
 void Gen::chain_keys_for_write(Data *d) {
   for (uint32_t i = 0; i < d->nkeys_; i++) {
-    Index &next = d->chain_[i].next_;  // the first, if any
-    find_indexes(d->chain_[i].key_, [&](const Index &i, const Data *) {
-      if (!next.size_) next = i;
-    });
+    FoundIndexes found;
+    find_locked(d->chain_[i].key_, found);
+    // The newest: those in the lookaside are in order, and otherwise there is normally only one.
+    int last = 0;
+    while (last + 1 < found.n && found.data[last + 1]) last++;
+    if (found.n) d->chain_[i].next_ = found.index[last];
   }
 }
 
-int Gen::write_remove(uint64_t *key, int nkeys, Index *i) {
+int Gen::reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r) {
   if (io_error_ || hdb()->read_only_) return -1;
+  assert(nkeys);
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(hsize + sizeof(Index));
   uint64_t l = size_to_length(size);
   WriteBuffer *b = get_buffer(nkeys, l);
   if (!b || io_error_) return -1;
-  Data *d = (Data *)b->cur_;
-  d->magic_ = DATA_MAGIC;
-  d->write_serial_ = header_->write_serial_++;
-  uint32_t o = (b->offset_ + (b->cur_ - b->start_) - data_offset_) / ATOMIC_WRITE_SIZE;
-  d->slice_ = slice_->islice_;
-  d->gen_ = igen_;
-  d->reserved1_ = 0;
-  d->offset_ = o;
-  ((&d->offset_)[1]) = 0;  // clear flags
+  Data *d = add_record(this, b, key, nkeys, size);
   d->remove_ = 1;
-  d->phase_ = b->phase_;
-  d->nkeys_ = nkeys;
-  assert(nkeys);
-  memset((void *)d->chain_, 0, nkeys * sizeof(KeyChain));
-  for (int j = 0; j < nkeys; j++) d->chain_[j].key_ = key[j];
-  DATA_TO_FOOTER(d)->nkeys_ = nkeys;
-  memcpy(DATA_TO_PTR(d), (void *)i, sizeof(Index));  // may be unaligned
-  char *target = (char *)(b->cur_ + hsize + sizeof(Index));
-  if (l != hsize + sizeof(Index)) memset(target, 0, l - hsize - sizeof(Index));
   d->length_ = sizeof(Index);
-  d->size_ = size;
-
-  b->cur_ += l;
+  memcpy(DATA_TO_PTR(d), (void *)i, sizeof(Index));  // may be unaligned
+  memset((char *)d + hsize + sizeof(Index), 0, l - hsize - sizeof(Index));
+  *r = {b, d, d->write_serial_ + 1};
   return 0;
 }
 
@@ -1593,15 +1677,8 @@ Data *Gen::read_data(const Index *i) {
 // Reading a record is in three parts, so that no mutex is held while waiting for the disk.  First find where it is. If
 // it is not on disk then that is all, and the result is in "data".
 //
-// This one is for an entry which was not just found in the index or lookaside, and needs the lock.
+// This one is for an entry in the index, and needs the lock.
 DataRead Gen::begin_read(const Index *i) {
-  uint32_t l = size_to_length(i->size_);
-  uint64_t o = data_offset_ + ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
-  for (auto &b : wbuf_) {
-    if (b.phase_ != i->phase_) continue;  // it will overwrite this data, which is still on disk
-    if (b.offset_ <= o && o + l <= b.offset_ + (b.cur_ - b.start_))
-      return begin_buffer_read(*i, (Data *)(b.start_ + (o - b.offset_)));
-  }
   DataRead r = begin_disk_read(*i, committed_);
   if (r.from_disk) r.buf = new_aligned(r.bytes);
   return r;
@@ -1611,27 +1688,13 @@ void Gen::begin_read(uint64_t key, std::vector<DataRead> &reads) {
   begin_read(key, reads, [](int) {});
 }
 
-// With the mutex for the sector, which is needed to read the lookaside.
-void Gen::begin_locked_read(uint64_t key, std::vector<DataRead> &reads) {
-  IndexShard &shard = key_shard(key);
-  std::lock_guard<std::mutex> lock(shard.mutex);
-  shard.locked_reads++;
-  find_indexes(key, [&](const Index &i, const Data *d) {
-    reads.push_back(d ? begin_buffer_read(i, d) : begin_disk_read(i, committed_));
-  });
-}
-
 bool Gen::might_exist(uint64_t key) {
   FoundIndexes found;
-  if (find_unlocked(key, found, [](int) {})) return found.n;
-  bool any = false;
-  std::lock_guard<std::mutex> lock(key_shard(key).mutex);
-  find_indexes(key, [&](const Index &, const Data *) { any = true; });
-  return any;
+  find(key, found, [](int) {});
+  return found.n;
 }
 
-// Copy a record from a write buffer, which must not be reused meanwhile: call with the lock, or if there is an entry
-// for it in the lookaside with the mutex for that.
+// Copy a record from a write buffer, which must be pinned.
 DataRead Gen::begin_buffer_read(const Index &i, const Data *b) {
   DataRead r;
   r.index = i;
@@ -1742,12 +1805,25 @@ int Gen::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
   return hit.size() > before ? 0 : 1;
 }
 
+// The next one may be in a write buffer, in which case it is in the lookaside, or on disk.
 int Gen::next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit) {
   for (uint32_t i = 0; i < d->nkeys_; i++) {
-    if (d->chain_[i].key_ == key && d->chain_[i].next_.size_) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      return add_hit(read_data(&d->chain_[i].next_), key, hit) ? 0 : -1;
+    const Index &next = d->chain_[i].next_;
+    if (d->chain_[i].key_ != key || !next.size_) continue;
+    DataRead r;
+    {
+      FoundIndexes found;
+      find(key, found, [](int) {});
+      int x = 0;
+      while (x < found.n && !(found.data[x] && found.index[x].offset_ == next.offset_ && found.index[x].phase_ == next.phase_))
+        x++;
+      r = x < found.n ? begin_buffer_read(next, found.data[x]) : begin_disk_read(next, found.committed);
     }
+    if (r.from_disk) {
+      r.buf = new_aligned(r.bytes);
+      read_from_disk(r);
+    }
+    return add_hit(r.from_disk ? finish_read(r) : r.data, key, hit) ? 0 : -1;
   }
   return 0;
 }

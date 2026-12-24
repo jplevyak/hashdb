@@ -36,6 +36,8 @@ class HashDB {
 
   using BatchReadCallback = std::function<void(size_t, int, std::vector<Extent>)>;
 
+  // Writes the value to the span, and returns its length.  Called without a lock, so those of different threads run at the
+  // same time.  It must not wait for another write to become durable, as they may be in the same buffer.
   using SerializeFn = std::function<uint64_t(std::span<uint8_t>)>;
 
   // Specify a contiguous part of the database, may be a raw disk, directory or file.

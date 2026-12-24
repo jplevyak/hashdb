@@ -212,7 +212,7 @@ int HashDB::next(uint64_t key, void *old_data, std::vector<Extent> &hit) {
   Slice *s = hdb->slice_[d->slice_].get();
   if ((int)d->gen_ >= s->gen_.size()) return -1;
   Gen *g = s->gen_[d->gen_].get();
-  return g->next(key, d, hit);  // takes the lock
+  return g->next(key, d, hit);
 }
 
 struct Reader {
@@ -403,24 +403,24 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
   if ((int)d->gen_ >= s->gen_.size()) return -1;
   if (!callback) {
     Gen *g = s->gen_[d->gen_].get();
-    int r = 0;
+    Reservation r;
+    Index dindex(d->offset_, 0, d->size_, 1, d->phase_);
+    Index iindex(d->offset_, 0, d->size_, 0, d->phase_);
+    std::vector<uint64_t> keys(d->nkeys_);
+    for (uint32_t j = 0; j < d->nkeys_; j++) keys[j] = d->chain_[j].key_;
     {
       std::lock_guard<std::mutex> lock(g->mutex_);
-      Index dindex(d->offset_, 0, d->size_, 1, d->phase_);
-      Index iindex(d->offset_, 0, d->size_, 0, d->phase_);
-      std::vector<uint64_t> keys(d->nkeys_);
-      for (uint32_t j = 0; j < d->nkeys_; j++) keys[j] = d->chain_[j].key_;
-      r = g->write_remove(keys.data(), d->nkeys_, &dindex);
-      if (r) return r;
+      if (g->reserve_remove(keys.data(), d->nkeys_, &dindex, &r)) return -1;
       for (uint64_t key : keys) {
         SectorWriter w(g, g->key_to_sector(key));
         if (!g->delete_lookaside(key, &iindex)) g->insert_lookaside(key, &dindex, nullptr);
       }
       g->insert_log(keys.data(), d->nkeys_, &dindex);
-      if (mode != SyncMode::Async)
-        r = g->sync_upto(g->header_->write_serial_, mode == SyncMode::Sync ? hdb->sync_wait_msec_ : 0);
     }
-    return r;
+    g->complete(r);
+    if (mode == SyncMode::Async) return 0;
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    return g->sync_upto(r.serial, mode == SyncMode::Sync ? hdb->sync_wait_msec_ : 0);
   }
   int nn = 1;
   // int size = sizeof(Writer) * nn;
@@ -603,7 +603,7 @@ void hashdb_index_fullness(HashDB *dd) {
         assert(x < 17);
         fcount[x]++;
       }
-      for (auto &shard : g->shard_) lacount += shard.lookaside.count();
+      lacount += g->lookaside_count_;
     }
   }
   print("bcount: ");

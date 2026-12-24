@@ -40,6 +40,7 @@
 #define INDEX_BYTES_PER_PART (ATOMIC_WRITE_SIZE * 1024)
 #define LOG_BUFFERS 2
 #define INDEX_LOCKS 256  // each for every 256th sector of the index
+#define PIN_SLOTS 64     // for threads to pin a write buffer
 #define MAX_DATA_SIZE (ATOMIC_WRITE_SIZE * (1ull << 32))  // Index::offset_ is 32 bits
 #define MAX_INDEX_SIZE ((1ull << 31) - (1ull << 20))      // positions in the index are ints, with room for rounding up
 #define INDEX_SYNCS_PER_PASS 4             // times the index is written for each pass over the data
@@ -150,46 +151,14 @@ struct Index {
   operator bool() { return !!(*(uint64_t *)this); }
 };
 
-struct LookasideEntry {
-  Index index;
-  const Data *data;  // in the write buffer, which is not reused while there is an entry.  Null for removes.
-};
-
-// Index entries for writes and removes which have not yet been committed to the index.
-// Never drops an entry: commit_data() treats a missing entry as "removed before commit".
-// Normally next_ is 0, however, for removes, next_ == 1.
-class LookasideCache {
- public:
-  void put(uint64_t key, const Index &i, const Data *d) { map_[key].push_back({i, d}); }
-  // The size is not compared as it will mismatch on removes.
-  int del(uint64_t key, const Index &i) {
-    auto it = map_.find(key);
-    if (it == map_.end()) return 0;
-    auto &v = it->second;
-    for (auto e = v.begin(); e != v.end(); ++e) {
-      if (e->index.offset_ == i.offset_ && e->index.next_ == i.next_ && e->index.phase_ == i.phase_) {
-        v.erase(e);
-        if (v.empty()) map_.erase(it);
-        return 1;
-      }
-    }
-    return 0;
-  }
-  // Entries for the key, oldest first, or nullptr.
-  const std::vector<LookasideEntry> *find(uint64_t key) const {
-    if (map_.empty()) return nullptr;  // avoids a division, and is common
-    auto it = map_.find(key);
-    return it == map_.end() ? nullptr : &it->second;
-  }
-  int count() const {
-    int n = 0;
-    for (const auto &e : map_) n += e.second.size();
-    return n;
-  }
-  void clear() { map_.clear(); }
-
- private:
-  std::unordered_map<uint64_t, std::vector<LookasideEntry>> map_;
+// The lookaside has the entries for writes and removes which have not yet been committed to the index, as a list for each
+// sector of the index.  Never drops an entry: commit_data() treats a missing entry as "removed before commit".  These are
+// read without a lock, so all of these are atomic, and the memory is not freed or used for anything else.
+struct LookasideNode {
+  uint64_t key;
+  uint64_t index;  // an Index: normally next_ is 0, however, for removes, next_ == 1
+  uint64_t data;   // a const Data *, in the write buffer, which is not reused while there is an entry.  Null for removes.
+  uint64_t next;   // number of the node, 0 at the end
 };
 
 struct LogHeader {

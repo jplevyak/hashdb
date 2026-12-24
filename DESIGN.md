@@ -43,7 +43,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 ### In-Memory Structures (Volatile)
 
 *   **WriteBuffer**: Buffers data before flushing to the persistent log. Each [Gen](gen.h#139-140) has double-buffered write buffers (`wbuf`).
-*   **LookasideCache**: A small, fast hash table ([NBlockHash](hashdb_internal.h#80-113)) that tracks recent updates/deletions not yet fully committed to the persistent [Index](hashdb_internal.h#161-162). This bridges the gap between [write](hashdb.cc#627-630) and [sync](hashdb.cc#139-152), ensuring read-your-writes consistency.
+*   **Lookaside**: A list for each sector of the index (`LookasideNode`) that tracks recent updates/deletions not yet fully committed to the persistent [Index](hashdb_internal.h#161-162). This bridges the gap between [write](hashdb.cc#627-630) and [sync](hashdb.cc#139-152), ensuring read-your-writes consistency.
 
 ## Lifecycle
 
@@ -55,7 +55,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 ### 2. Write Path (`HashDB::write`)
 1.  **Hash computation**: Key is hashed to determine Slice and Bucket.
 2.  **Buffering**: Data is appended to the current [WriteBuffer](gen.h#9-26).
-3.  **Lookaside Insertion**: A mapping is added to the `LookasideCache` so the data is immediately visible.
+3.  **Lookaside Insertion**: A mapping is added to the lookaside. The data is visible once it has been copied to the buffer.
 4.  **Log Flush (Async/Sync)**:
     *   When the buffer fills or [sync](hashdb.cc#139-152) is requested, the [WriteBuffer](gen.h#9-26) is formatted into [Data](hashdb_internal.h#210-226) chunks and written to disk.
     *   A [LogEntry](hashdb_internal.h#197-204) is created to record the new indices.
@@ -63,7 +63,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 
 ### 3. Read Path (`HashDB::read`)
 1.  **Slice & Gen Selection**: Key determines the [Slice](slice.cc#31-108) (usually via modulo or consistent hashing, though currently simple modulo in `HDB::read`).
-2.  **Lookaside Check**: First, check `LookasideCache`. If found (and not deleted), return data.
+2.  **Lookaside Check**: First, check the lookaside. If found (and not deleted), return data.
 3.  **Index Lookup**:
     *   Calculate bucket: `key % buckets` (ModuloHash).
     *   Scan [Index](hashdb_internal.h#161-162): Check primary bucket and overflow chains.
@@ -124,9 +124,11 @@ Recovery cost is proportional to the amount of data written since the last succe
 *   **Thread Pool**: [HDB](hdb.h#11-36) manages a thread pool for parallel operations across slices.
 *   **Locking**:
     *   `HDB::mutex`: Protects global state (e.g., list of slices).
-    *   `Gen::mutex_`: For everything which writes, including to the index and log. Reads do not take it, other than `next()` and `verify()`. It is not held for disk I/O or for hashing: the hashes of the records in a write buffer are computed once it is full or being flushed, while the previous buffer may still be being written. Records which are still in a write buffer have no hash.
-    *   `IndexShard::mutex`: There are 256 for each Generation, each for every 256th sector of the index and the part of the lookaside for the keys in these. Changing either needs both this and `Gen::mutex_`, by using a `SectorWriter`. Take `Gen::mutex_` first, and only one of these at a time. Reading the lookaside needs this. An entry moves from the lookaside to the index with this held, so that a read finds it in one or the other. While there is an entry in the lookaside its write buffer is not reused, so a read can copy the value with only this held. A write with several keys becomes visible for one key at a time.
-    *   **Without a mutex**: `Gen::find_unlocked()` reads the index if there is nothing in the lookaside for the sector, which is most lookups. `sector_state_` has a number for each sector, which `SectorWriter` changes before and after a change. A reader loads this, the entries and the committed position, and then this again. If it is not the same it tries again, and after a few times uses the mutex. The entries are only changed by `set_index()` and `set_next()`, which are atomic. If you change the order of any of these steps then also change `test_model.cc`, which checks it.
+    *   `Gen::mutex_`: For everything which writes, including to the index and log. Reads do not take it, other than `verify()`. It is not held for disk I/O, or while copying or hashing values.
+    *   **Writing a record**: `Gen::reserve()` has the lock, and reserves the space and adds the keys to the log and the lookaside. `Gen::complete()` does not, and copies the value, sets `magic_` so that it can be read, and then the hash. `WriteBuffer::copying_` counts the records which are not complete, and `write_buffer()` waits for these. So the function which provides a value must not wait for another write to become durable.
+    *   `IndexShard::mutex`: There are 256 for each Generation, each for every 256th sector of the index and the lookaside for the keys in these. Changing either needs both this and `Gen::mutex_`, by using a `SectorWriter`. Take `Gen::mutex_` first, and only one of these at a time. An entry moves from the lookaside to the index with this held, so that a read finds it in one or the other. A write with several keys becomes visible for one key at a time.
+    *   **Without a mutex**: `Gen::find_unlocked()` reads the lookaside and the index. `sector_state_` has a number for each sector, which `SectorWriter` changes before and after a change, and which includes the first node of the lookaside. A reader loads this, the entries and the committed position, and then this again. If it is not the same it tries again, and after a few times uses the mutex. The entries are only changed by `set_index()`, `set_next()`, `insert_lookaside()` and `delete_lookaside()`, which are atomic.
+    *   **Reading from a write buffer**: `Gen::pin()` adds to a count for the buffer before the state is checked again, and it is not reused until `wait_for_readers()` finds that all of these are zero. If you change the order of any of these steps then also change `test_model.cc`, which checks it.
 *   **Write Position**: `Gen::submitted_` and `Gen::committed_` are atomic, and only increase: the pass over the data area times its size, plus the position. The phase is whether the pass is odd. A record is intact until `submitted_` is more than the size of the data area past it. `submitted_` is changed before the write to disk begins, and checked after each read from disk ends, so this needs no lock. See [LOCKFREE.md](LOCKFREE.md).
 *   **Reading many keys** (`BatchReader`): the keys are queued in chunks for a few threads, each with an io_uring. These look up the keys, submit reads for up to 32 at a time, and call the callbacks. Reading a record is in the same three parts as for other reads: `begin_read()` finds the entries, then the I/O and checking the hash, and `finish_read()` discards the data if it has been overwritten. If io_uring fails to read something it is read again with `pread()`. Each thread also polls an eventfd, which wakes it when there are new keys. The other callbacks use the thread pool, as those may block.
 *   **Sync Thread**: A background thread ([sync_main](hashdb.cc#139-152)) wakes up periodically to flush buffers and commit index changes to disk.

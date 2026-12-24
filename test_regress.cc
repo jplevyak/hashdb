@@ -1463,19 +1463,20 @@ static void unlocked_lookups() {
     FoundIndexes found;
     return g->find_unlocked(key, found, [](int) {});
   };
-  // Not when there may be entries in the lookaside, for a write or a remove, until these have been written.
-  CHECK(unlocked(1) && !put(db.get(), 1ull << 48 | 1, "two") && !unlocked(1) && unlocked(1000));
-  CHECK(has(db.get(), 1, "one") && has(db.get(), 1ull << 48 | 1, "two") && locked_reads(g) > locked);
+  // Nor when there are entries in the lookaside, for a write or a remove, until these have been written.
+  CHECK(unlocked(1) && !put(db.get(), 1ull << 48 | 1, "two") && unlocked(1) && unlocked(1000));
+  CHECK(has(db.get(), 1, "one") && has(db.get(), 1ull << 48 | 1, "two"));
   CHECK(!put(db.get(), 1000, "", Mode::Flush) && unlocked(1));
   Hits hits;
-  CHECK(!db->read(1, hits) && !db->remove(hits[0].data) && !unlocked(1) && get(db.get(), 1) == 1);
+  CHECK(!db->read(1, hits) && !db->remove(hits[0].data) && unlocked(1) && get(db.get(), 1) == 1);
   CHECK(!put(db.get(), 1001, "", Mode::Flush) && unlocked(1) && get(db.get(), 1) == 1);
   // If a buffered value is removed then nothing remains.
   hits.clear();
-  CHECK(!put(db.get(), 1, "removed") && !unlocked(1));
+  CHECK(!put(db.get(), 1, "removed") && unlocked(1));
   CHECK(!db->read(1, hits) && !db->remove(hits[0].data) && unlocked(1) && get(db.get(), 1) == 1);
   CHECK(!put(db.get(), 1002, "", Mode::Flush) && unlocked(1) && get(db.get(), 1) == 1);
-  CHECK(!put(db.get(), 1, "cleared") && !unlocked(1) && !db->reinitialize() && unlocked(1) && get(db.get(), 1) == 1);
+  CHECK(!put(db.get(), 1, "cleared") && unlocked(1) && !db->reinitialize() && unlocked(1) && get(db.get(), 1) == 1);
+  CHECK(!g->lookaside_count_ && locked_reads(g) == locked);
   {
     std::lock_guard<std::mutex> lock(g->mutex_);
     SectorWriter w(g, 0);
@@ -1609,6 +1610,257 @@ static void changing_sector() {
   db.release();  // its state is not valid
 }
 
+// Many threads copy values into the same buffers at once.  Each must see its own at once, and all must be valid on disk.
+static void concurrent_writers() {
+  const uint64_t THREADS = 8, N = 1500;
+  auto value = [](uint64_t k) { return std::string((k * 7919) % 20000, 'a' + k % 26) + std::to_string(k); };
+  auto open = [] {
+    auto db = HashDB::create();
+    db->write_buffer_size_ = 64 << 10;
+    db->init_data_per_index_ = 1024;
+    CHECK(!db->slice(".", 256 << 20) && !db->open(HashDB::HDB_CHECK_HASH));
+    return db;
+  };
+  auto db = open();
+  std::vector<std::thread> threads;
+  for (uint64_t t = 0; t < THREADS; t++)
+    threads.emplace_back([&, t] {
+      for (uint64_t i = 0; i < N; i++) {
+        uint64_t k = i * THREADS + t + 1, before = k - (i % 50) * THREADS;
+        CHECK(!put(db.get(), k, value(k), i % 100 ? Mode::Async : i % 200 ? Mode::Flush : Mode::Sync));
+        CHECK(has(db.get(), k, value(k)) && has(db.get(), before, value(before)));
+      }
+    });
+  for (auto &t : threads) t.join();
+  for (int reopened = 0; reopened < 2; reopened++) {
+    for (uint64_t k = 1; k <= N * THREADS; k++) CHECK(has(db.get(), k, value(k)));
+    CHECK(!db->verify() && !db->close());
+    if (!reopened) db = open();
+  }
+}
+
+// While one value is being copied others can be written and read, but the buffer is not written to disk.
+static void write_while_copying() {
+  auto db = open_db();
+  Slice *slice = ((HDB *)db.get())->slice_[0].get();
+  // so that there are old records in the same place in both of the buffers
+  for (int i = 0; i < 2; i++) CHECK(!put(db.get(), 5, std::string(5000, 'o'), Mode::Flush));
+  std::atomic<bool> copying{false}, finish{false}, flushed{false};
+  uint64_t slow = 1;
+  std::string v(5000, 's');
+  std::thread writer([&] {
+    CHECK(!db->write(&slow, 1, v.size(), [&](std::span<uint8_t> s) {
+      memcpy(s.data(), v.data(), 100);
+      copying = true;
+      while (!finish) usleep(100);
+      memcpy(s.data(), v.data(), v.size());
+      return v.size();
+    }, Mode::Async));
+  });
+  while (!copying) usleep(100);
+  CHECK(get(db.get(), 1) == 1 && !slice->might_exist(1));  // not yet
+  CHECK(!put(db.get(), 2, "other") && has(db.get(), 2, "other"));
+  Hits hits;
+  CHECK(!db->read(2, hits) && !db->remove(hits[0].data) && get(db.get(), 2) == 1);
+  db->free_chunk(hits[0].data);
+  std::thread flusher([&] {
+    CHECK(!put(db.get(), 3, "flush", Mode::Flush));
+    flushed = true;
+  });
+  while (get(db.get(), 3)) usleep(100);
+  usleep(50000);
+  CHECK(!flushed);
+  CHECK(!put(db.get(), 4, "next buffer") && has(db.get(), 4, "next buffer") && has(db.get(), 3, "flush"));
+  finish = true;
+  writer.join();
+  CHECK(has(db.get(), 1, v));
+  flusher.join();
+  CHECK(!db->close());
+  db = open_db();
+  CHECK(has(db.get(), 1, v) && get(db.get(), 2) == 1 && has(db.get(), 3, "flush") && has(db.get(), 4, "next buffer"));
+}
+
+// The older value can be read until the new one is complete.
+static void chain_while_copying() {
+  auto db = HashDB::create();
+  db->chain_collisions_ = true;
+  CHECK(!db->slice(".", SIZE) && !db->open());
+  CHECK(!put(db.get(), 1, "old", Mode::Flush));
+  uint64_t key = 1;
+  CHECK(!db->write(&key, 1, 3, [&](std::span<uint8_t> s) {
+    CHECK(has(db.get(), 1, "old"));
+    memcpy(s.data(), "new", 3);
+    return 3;
+  }, Mode::Async));
+  CHECK(has(db.get(), 1, "new"));
+  CHECK(!put(db.get(), 2, "", Mode::Flush) && has(db.get(), 1, "new"));
+}
+
+// If the function for the value throws then there is no value, and nothing else is affected.
+static void serializer_throws() {
+  crash_after([] {
+    auto db = open_db();
+    CHECK(!put(db.get(), 2, "before", Mode::Flush));
+    for (uint64_t len : {0, 100, 5000}) {
+      uint64_t keys[] = {1, 2};
+      bool caught = false;
+      try {
+        db->write(keys, 2, len, [](std::span<uint8_t>) -> uint64_t { throw 1; }, Mode::Flush);
+      } catch (int) {
+        caught = true;
+      }
+      CHECK(caught && get(db.get(), 1) == 1 && has(db.get(), 2, "before"));
+      CHECK(!((HDB *)db.get())->slice_[0]->might_exist(1));
+    }
+    CHECK(!put(db.get(), 3, "after", Mode::Flush));
+    CHECK(get(db.get(), 1) == 1 && has(db.get(), 2, "before") && has(db.get(), 3, "after"));
+    CHECK(!((HDB *)db.get())->slice_[0]->gen_[0]->lookaside_count_);
+    db.release();
+  });
+  auto db = open_db(0, HashDB::HDB_CHECK_HASH);
+  CHECK(get(db.get(), 1) == 1 && has(db.get(), 2, "before") && has(db.get(), 3, "after"));
+}
+
+// Whether the key is in the index, so no longer in the lookaside.
+static bool index_has(Gen *g, uint64_t key) {
+  FoundIndexes found;
+  return g->find_unlocked(key, found, [](int) {}) && found.n && !found.data[0];
+}
+
+// A buffer is not reused while a value is being read from it, and a value is not read from a buffer which was.
+static void read_while_reusing() {
+  auto db = open_db();
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  auto read = [&](std::function<void(int)> f) {
+    std::vector<DataRead> reads;
+    g->begin_read(1, reads, f);
+    CHECK(reads.size() == 1);
+    if (reads[0].from_disk) {
+      g->read_from_disk(reads[0]);
+      reads[0].data = g->finish_read(reads[0]);
+    }
+    Hits hits;
+    CHECK(add_hit(reads[0].data, 1, hits) && hits.size() == 1);
+    CHECK(std::string((char *)hits[0].data, hits[0].len) == "value");
+    db->free_chunk(hits[0].data);
+    return reads[0].from_disk;
+  };
+  auto reuse = [&](uint64_t k) {  // both of the buffers
+    for (uint64_t i = 0; i < 4; i++) CHECK(!put(db.get(), k + i, std::string(5000, 'x'), Mode::Flush));
+  };
+  for (int at = 0; at < 3; at++) {
+    CHECK(!put(db.get(), 1, "value"));
+    int calls = 0;
+    std::thread later;
+    CHECK(read([&](int step) {
+      if (step == at && !calls++) std::thread([&] {
+          if (at < 2) return reuse(100 + 10 * at);
+          // The buffer is pinned, so is not reused, but the values become durable and it is removed from the lookaside.
+          later = std::thread([&] { reuse(120); });
+          while (!index_has(g, 1)) usleep(100);
+        }).join();
+    }));
+    if (later.joinable()) later.join();
+    Hits hits;
+    CHECK(!db->read(1, hits) && !db->remove(hits[0].data, Mode::Flush));
+    db->free_chunk(hits[0].data);
+  }
+  // From when the state has been checked till the value has been copied.
+  CHECK(!put(db.get(), 1, "value"));
+  std::atomic<bool> reused{false};
+  std::thread t;
+  CHECK(!read([&](int step) {
+    if (step != 3) return;
+    t = std::thread([&] {
+      reuse(200);
+      reused = true;
+    });
+    while (!index_has(g, 1)) usleep(100);
+    usleep(50000);
+    CHECK(!reused);
+  }));
+  t.join();
+}
+
+// next() takes no lock, for a value in a write buffer or on disk.
+static void next_without_lock() {
+  auto db = HashDB::create();
+  db->chain_collisions_ = true;
+  CHECK(!db->slice(".", SIZE) && !db->open(HashDB::HDB_CHECK_HASH));
+  CHECK(!put(db.get(), 1, "first", Mode::Flush) && !put(db.get(), 1, "second"));
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  auto newer = [&](const std::string &a, const std::string &b) {
+    Hits hits, older;
+    CHECK(!db->read(1, hits) && !hits.empty() && !db->next(1, hits[0].data, older) && older.size() == 1);
+    CHECK(std::string((char *)hits[0].data, hits[0].len) == a);
+    CHECK(std::string((char *)older[0].data, older[0].len) == b);
+    for (auto &h : hits) db->free_chunk(h.data);
+    for (auto &h : older) db->free_chunk(h.data);
+  };
+  {
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    std::thread([&] { newer("second", "first"); }).join();
+  }
+  CHECK(!put(db.get(), 2, "", Mode::Flush));
+  newer("second", "first");
+  // the older one is also in the buffer
+  Hits hits, older;
+  for (auto v : {"z", "a", "b"}) CHECK(!put(db.get(), 3, v));
+  CHECK(!db->read(3, hits) && hits.size() == 3);
+  std::unique_lock<std::mutex> lock(g->mutex_);
+  std::thread([&] {
+    CHECK(!db->next(3, hits[2].data, older) && older.size() == 1 && !memcmp(older[0].data, "a", 1));
+  }).join();
+  lock.unlock();
+  // each replaced the one before
+  CHECK(!put(db.get(), 2, "", Mode::Flush) && has(db.get(), 3, "b"));
+}
+
+// Walk the chains of values while these are written, and move from the buffers to disk.
+static void next_while_writing() {
+  auto db = HashDB::create();
+  db->chain_collisions_ = true;
+  db->write_buffer_size_ = 64 << 10;
+  CHECK(!db->slice(".", 256 << 20) && !db->open(HashDB::HDB_CHECK_HASH));
+  const uint64_t KEYS = 20, APART = 1000;  // so that each has a sector of the index
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> steps{0};
+  std::vector<std::thread> threads;
+  auto check = [](uint64_t k, const HashDB::Extent &e) {
+    std::string v((char *)e.data, e.len);
+    CHECK(v.size() > 1000 && v[0] == (char)('a' + k) && v == std::string(v.size(), v[0]));
+  };
+  for (uint64_t k = 0; k < KEYS; k++) CHECK(!put(db.get(), (k + 1) * APART, std::string(1001, 'a' + k), Mode::Flush));
+  for (int t = 0; t < 4; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      while (!stop) {
+        uint64_t k = rng() % KEYS;
+        Hits hits;
+        CHECK(!db->read((k + 1) * APART, hits) && !hits.empty());
+        for (auto &h : hits) check(k, h);
+        for (int i = 0; i < 10 && !hits.empty(); i++) {
+          Hits older;
+          CHECK(!db->next((k + 1) * APART, hits.back().data, older));
+          for (auto &h : hits) db->free_chunk(h.data);
+          for (auto &h : older) check(k, h);
+          steps += older.size();
+          hits = older;
+        }
+        for (auto &h : hits) db->free_chunk(h.data);
+      }
+    });
+  std::mt19937_64 rng(9);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  for (int i = 0; i < 20000 && std::chrono::steady_clock::now() < deadline; i++) {
+    uint64_t k = rng() % KEYS;
+    CHECK(!put(db.get(), (k + 1) * APART, std::string(1001 + rng() % 4000, 'a' + k)));
+  }
+  while (!steps) usleep(100);
+  stop = true;
+  for (auto &t : threads) t.join();
+}
+
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
     T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
@@ -1623,7 +1875,9 @@ static const std::map<std::string, void (*)()> tests = {
     T(reads_without_lock), T(never_missed), T(read_while_wrapping),
     T(read_while_cleaning), T(reinitialize_during_read), T(unverified_after_crash),
     T(changed_during_lookup), T(pass_during_lookup), T(unlocked_lookups), T(read_while_committing),
-    T(changing_sector),
+    T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
+    T(chain_while_copying),
+    T(read_while_reusing), T(next_without_lock), T(next_while_writing),
 #undef T
 };
 

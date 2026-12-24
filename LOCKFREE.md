@@ -1,6 +1,6 @@
 # Reading the index without the lock
 
-Status: all three steps are done. The sections from "Is it worth doing?" on are the proposal as it was before these, other than "Testing", "Risks" and where noted.
+Status: all three steps are done, and since then what is in "Writing in parallel". The sections from "Is it worth doing?" on are the proposal as it was before these, other than "Testing", "Risks" and where noted.
 
 ## Summary
 
@@ -64,6 +64,32 @@ Differences from the proposal below:
 - Values in a write buffer are copied while holding the mutex for the sector, the option at the end of step 2. An entry in the lookaside has a pointer to its record, so the position and phase of the buffers are not needed.
 - `set_committed()` only takes the mutex for the sectors which have something to clean.
 - On starting a pass, `committed_` is set to the end of the previous one until all sectors have been cleaned. Otherwise entries from two passes before would seem to be from the new one.
+
+## Writing in parallel
+
+Done after the three steps, and changes some of the above:
+
+- **Values are copied and hashed without a lock.** `Gen::reserve()` has the lock while it reserves space in the write buffer and adds the entries to the lookaside. `Gen::complete()` then copies and hashes the value without it, and sets `magic_` last. A read ignores a record until then, so a value can be read once `write()` returns. The buffer counts the records which are not complete, and is not written to disk until there are none.
+- **The lookaside is read without a mutex.** It is now a list for each index sector, of nodes in an array which is never freed while the database is open. The number of the first is in `sector_state_`, instead of how many there are, so one version covers both the lookaside and the index.
+- **Values in a write buffer are read without a mutex.** A reader pins the buffer, and then checks that the sector has not changed. A buffer is only reused after its entries were removed and there are no pins. There are 64 sets of pins so that threads seldom share a cache line.
+- **`next()` does not take the lock.**
+- The mutex of a shard is still used by a lookup if the sector is being changed, after four tries, or if there are more than 64 entries in the lookaside for the sector.
+
+Before and after, the median of three runs. Writes are to a RAM disk other than where noted, in thousands/s:
+
+| Writing | 1 thread | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| 100 bytes | 612 → 842 | 600 → 819 | | 431 → 478 | 370 → 384 |
+| 4,000 bytes | 190 → 187 | 234 → 298 | 167 → 397 | 256 → 423 | 160 → 378 |
+| 4,000 bytes, NVMe | 215 → 210 | | | 166 → 329 | |
+| 64,000 bytes | 35 → 36 | | | 27 → 46 | |
+
+| Thousands of lookups/s | 1 thread | 8 | 32 |
+|---|---|---|---|
+| Values in a write buffer | 5,322 → 6,578 | 26,957 → 53,584 | 51,291 → 110,468 |
+| Missing keys | 33,758 → 32,210 | | 559,417 → 550,238 |
+
+With small values more threads still make writes slower, as nearly all of the time is then spent with the lock. Runs vary: the 256 is 155 to 170 in others.
 
 ## Is it worth doing?
 
@@ -233,4 +259,6 @@ A mistake would be a key which is occasionally not found, or the wrong data, und
 ## What remains
 
 - Run all of the tests on ARM with Linux.
-- Values in a write buffer still need a mutex. Without it, the buffer could be reused while the value is being copied, so this would need something like a version for each buffer.
+- Run the tests of writing in parallel on ARM, which so far only `test_model` covers.
+- Reserving space for small values, and moving entries to the index, still need `Gen::mutex_`.
+- If the function for a value throws, the record becomes one which removes itself. With `chain_collisions_`, if another value for the key was written meanwhile then `next()` does not get past it to older ones, and after a crash the older value may be gone.
