@@ -1610,6 +1610,125 @@ static void changing_sector() {
   db.release();  // its state is not valid
 }
 
+// The same for the lookaside: entries move between nodes, which are reused at once for other sectors.
+static void changing_lookaside() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  auto key = [](uint64_t i, uint64_t sector) { return (i + 1) << 48 | sector * BUCKETS_PER_SECTOR; };
+  const uint64_t SAME = key(1, 0), OTHER = key(2, 0), SOMETIMES = key(1, 1);
+  Data *same = (Data *)g->wbuf_[0].start_, *sometimes = (Data *)(g->wbuf_[0].start_ + 4096);
+  for (Data *d : {same, sometimes}) {
+    memset((void *)d, 0, sizeof(Data));
+    d->magic_ = DATA_MAGIC;
+  }
+  Index same_index(10, 0, 1, 0, 0), other_index(11, 0, 1, 0, 0), sometimes_index(12, 0, 1, 0, 0);
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> found{0};
+  std::unique_lock<std::mutex> lock(g->mutex_);
+  auto change = [&](uint64_t k, auto f) {
+    SectorWriter w(g, g->key_to_sector(k));
+    f();
+  };
+  change(SAME, [&] { g->insert_lookaside(SAME, &same_index, same); });
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; t++)
+    threads.emplace_back([&, t] {
+      for (uint64_t n = 0; !stop; n++) {
+        FoundIndexes f;
+        if ((n + t) & 1) {
+          if (!g->find_unlocked(SAME, f, [](int) {})) continue;
+          CHECK(f.n == 1 && f.index[0].offset_ == 10 && f.data[0] == same);
+          found.fetch_add(1, std::memory_order_relaxed);
+        } else if (g->find_unlocked(SOMETIMES, f, [](int) {}))
+          CHECK(!f.n || (f.n == 1 && f.index[0].offset_ == 12 && f.data[0] == sometimes));
+      }
+    });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  std::mt19937_64 rng(1);
+  auto pause = [&] {
+    for (int n = rng() % 64; n > 0; n--) std::atomic_signal_fence(std::memory_order_seq_cst);
+  };
+  while (std::chrono::steady_clock::now() < deadline || found < 1000) {
+    for (int i = 0; i < 1000; i++) {
+      change(SAME, [&] { g->insert_lookaside(OTHER, &other_index, same); });
+      pause();
+      change(SAME, [&] {
+        CHECK(g->delete_lookaside(SAME, &same_index));
+        g->insert_lookaside(SAME, &same_index, same);
+      });
+      pause();
+      change(SAME, [&] { CHECK(g->delete_lookaside(OTHER, &other_index)); });
+      change(SOMETIMES, [&] { g->insert_lookaside(SOMETIMES, &sometimes_index, sometimes); });
+      pause();
+      change(SOMETIMES, [&] { CHECK(g->delete_lookaside(SOMETIMES, &sometimes_index)); });
+    }
+  }
+  stop = true;
+  for (auto &t : threads) t.join();
+  lock.release();
+  db.release();  // its state is not valid
+}
+
+// The same for a write buffer: a record is completed, read, removed and then the buffer is reused.
+static void changing_buffer() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  const uint64_t KEY = 1;
+  const int WORDS = 40;
+  WriteBuffer *b = &g->wbuf_[0];
+  Data *d = (Data *)b->start_;
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> found{0};
+  std::unique_lock<std::mutex> lock(g->mutex_);
+  memset((void *)d, 0, sizeof(Data));
+  d->nkeys_ = d->size_ = 1;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; t++)
+    threads.emplace_back([&] {
+      while (!stop) {
+        FoundIndexes f;
+        g->find(KEY, f, [](int) {});
+        if (!f.n) continue;
+        CHECK(f.n == 1 && f.data[0] == d);
+        const volatile uint64_t *v = (const uint64_t *)DATA_TO_PTR(d);
+        for (int i = WORDS - 1; i >= 0; i--) CHECK(v[i] == f.index[0].offset_);
+        found.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  std::mt19937_64 rng(1);
+  auto pause = [&] {
+    for (int n = rng() % 256; n > 0; n--) std::atomic_signal_fence(std::memory_order_seq_cst);
+  };
+  auto fill = [&](uint64_t x) {
+    for (int i = 0; i < WORDS; i++) ((volatile uint64_t *)DATA_TO_PTR(d))[i] = x;
+  };
+  for (uint32_t n = 1; std::chrono::steady_clock::now() < deadline || found < 1000; n++) {
+    Index index(n % 1000000, 0, 1, 0, 0);
+    __atomic_store_n(&d->magic_, 0, __ATOMIC_RELAXED);  // as add_record()
+    b->copying_ = 1;
+    {
+      SectorWriter w(g, g->key_to_sector(KEY));
+      g->insert_lookaside(KEY, &index, d);
+    }
+    g->complete({b, d, 0}, WORDS * 8, [&](std::span<uint8_t>) {
+      fill(index.offset_);
+      return WORDS * 8;
+    });
+    pause();
+    {
+      SectorWriter w(g, g->key_to_sector(KEY));
+      CHECK(g->delete_lookaside(KEY, &index));
+    }
+    g->wait_for_readers(*b);
+    fill(~0ull);
+  }
+  stop = true;
+  for (auto &t : threads) t.join();
+  lock.release();
+  db.release();  // its state is not valid
+}
+
 // Many threads copy values into the same buffers at once.  Each must see its own at once, and all must be valid on disk.
 static void concurrent_writers() {
   const uint64_t THREADS = 8, N = 1500;
@@ -1875,6 +1994,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(reads_without_lock), T(never_missed), T(read_while_wrapping),
     T(read_while_cleaning), T(reinitialize_during_read), T(unverified_after_crash),
     T(changed_during_lookup), T(pass_during_lookup), T(unlocked_lookups), T(read_while_committing),
+    T(changing_lookaside), T(changing_buffer),
     T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
     T(chain_while_copying),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
