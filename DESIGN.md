@@ -125,10 +125,10 @@ Recovery cost is proportional to the amount of data written since the last succe
 *   **Locking**:
     *   `HDB::mutex`: Protects global state (e.g., list of slices).
     *   `Gen::mutex`: Granular locking per Generation for index/log access. It is not held for disk I/O or for hashing: the hashes of the records in a write buffer are computed once it is full or being flushed, while the previous buffer may still be being written, and those of records read from disk are checked before taking the lock again. Records which are still in a write buffer have no hash.
+*   **Sync Thread**: A background thread ([sync_main](hashdb.cc#139-152)) wakes up periodically to flush buffers and commit index changes to disk.
 
 ## BLAKE3
 `blake3*` are unmodified files from the `c` directory of [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.3 (CC0 or Apache 2.0). On x86-64 the SSE2, SSE4.1, AVX2 and AVX-512 versions are all included and one is selected when running, on 64-bit ARM NEON is used, and elsewhere the portable version. All give the same hashes.
-*   **Sync Thread**: A background thread ([sync_main](hashdb.cc#139-152)) wakes up periodically to flush buffers and commit index changes to disk.
 
 ## Storage Format Constants
 *   `ATOMIC_WRITE_SIZE`: 512 bytes (aligned for atomic sector writes, unit of allocation).

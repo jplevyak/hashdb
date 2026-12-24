@@ -1,57 +1,136 @@
 # hashdb
 
-A high-performance, persistent key-value store written in C++.
+A persistent key-value store for C++, for 64-bit keys and values of up to about 1MB. It is a library which stores its data in files or raw devices of a fixed size.
 
-## Features
+- **Log-structured:** values are written sequentially, and a read is normally a single disk read.
+- **Durable when you ask for it:** each write can return immediately, or wait until it is on disk.
+- **Crash recovery:** the database recovers when it is opened after a crash.
+- **Checked:** every value is stored with a BLAKE3 hash.
+- **Multiple disks:** a database can be spread over several files or devices.
+- **Thread safe**, with optional callbacks for asynchronous use.
 
-- **Slicing:** The database can be split across multiple files or raw devices.
-- **Asynchronous I/O:** Writes are performed asynchronously for high throughput.
-- **Collision Chaining:** Hash collisions are handled using chaining.
-- **Data Verification:** The database includes a `verify()` method to check for data integrity.
+## Before you use it
 
-## Design
+`hashdb` differs from most key-value stores in ways that matter:
 
-`hashdb` is a key-value store designed for high performance and reliability. It uses a combination of in-memory and on-disk data structures to provide fast access to data.
-
-### Slices and Generations
-
-The database is divided into one or more **slices**, which can be a file, a directory, or a raw device. Each slice can have multiple **generations**, allowing for a form of versioning and making it possible to roll back to a previous state.
-
-### Indexing
-
-The keys are hashed and stored in an index. The index uses a combination of buckets and overflow lists to handle collisions. The size of the index is determined by a prime number to ensure a good distribution of keys. The `prime.cc` file contains the implementation of the Miller-Rabin primality test, which is used to find a suitable prime number for the index size.
+- **When it is full, new values overwrite the oldest ones.** This is not an error. The size must be large enough for everything you want to keep, or your application must be able to lose old values, like a cache.
+- **Writing a key again adds a value, it does not replace the old one.** `read()` returns all the values for a key, in no particular order. To replace a value, `remove()` the old one.
+- **Keys are not hashed.** The low 32 bits select the place in the index and the high 16 bits are compared before reading from disk, so keys should be well distributed, such as the output of a hash function.
+- **`slice()` exits the process** if a path does not exist or can not be opened.
 
 ## Building
 
-To build the project, you will need a C++ compiler and the `make` utility. The project also has a dependency on a garbage collector library (`libgc`).
+This needs GNU `make` and a compiler with the C++23 `<print>` header: g++ 14 or later, or clang 18 or later with the standard library from g++ 14. There are no other dependencies. It is tested on Linux on x86-64.
 
 ```bash
-make
+make libhashdb.a CXX=g++-14
 ```
 
-This will create a static library `libhashdb.a`.
+`make` alone also builds and runs all the tests. **This deletes any `hashdb.data` in the current directory.**
+
+| Option | Effect |
+|---|---|
+| `CXX=...`, `CC=...` | The C++ and C compilers |
+| `OPTIMIZE=` | Build without `-O3` |
+| `NATIVE=1` | Use all the features of this CPU. The library may not run on others. |
+
+There is no `make install`. To use the library, copy `hashdb.h`, `threadpool.h` and `libhashdb.a`:
+
+```bash
+g++-14 -std=c++23 example.cc libhashdb.a -lpthread -o example
+```
 
 ## Usage
 
-Here is an example of how to use the `hashdb` library:
-
 ```cpp
 #include "hashdb.h"
+#include <cstdio>
 #include <vector>
 
 int main() {
-  HashDB *db = new_HashDB();
-  db->slice(".", 1000000000);  // "hashdb.data" in directory "." of 100MB
-  db->slice("tmp/mem.db");     // "mem.db" in "tmp" of current size of mem.db
-  db->open();
-  char buf[128] = "test data";
-  db->write(0x1234123412341234ul, buf, 128);
+  auto db = HashDB::create();
+  db->slice(".", 100000000);  // 100MB in "hashdb.data" in the current directory
+  if (db->open()) return 1;
+
+  uint64_t key = 0x1234123412341234ul;
+  char value[] = "test data";
+  if (db->write(key, value, sizeof(value), HashDB::SyncMode::Sync)) return 1;
+
   std::vector<HashDB::Extent> hits;
-  db->read(0x1234123412341234ul, hits);
-  for (int i = 0; i < hits.size(); i++)
-    db->free_chunk(hits[i].data);
-  db->close();
-  delete db;
-  return 0;
+  if (db->read(key, hits) == 0) {  // 0: found, 1: not found, -1: error
+    for (auto &hit : hits) printf("%u bytes: %s\n", hit.len, (char *)hit.data);
+    db->remove(hits[0].data);  // remove takes a value returned by read
+  }
+  for (auto &hit : hits) db->free_chunk(hit.data);  // also after an error
+
+  return db->close();  // non-zero if data could not be saved
 }
 ```
+
+### Slices
+
+Call `slice()` once for each part of the database before `open()`, in the same order each time. The path must exist, and is one of:
+
+| Path | Data is stored in |
+|---|---|
+| A directory | `hashdb.data` in that directory, which is created if needed |
+| A file | That file |
+| A raw device | The device. **This overwrites what is on it.** |
+
+The size is in bytes. An existing database keeps the size it was created with, and files are never truncated. Without a size, a file or device is used at its current size. Do not make a slice larger than 2TB, which is the most the index can address. This is not checked.
+
+### Durability
+
+The last argument of `write()` and `remove()` selects when they return:
+
+| `SyncMode` | Returns | After a crash |
+|---|---|---|
+| `Async` (default) | Immediately | The last several seconds may be lost |
+| `Sync` | Once on disk, after waiting up to 50 ms to share the disk write with others | Kept |
+| `Flush` | Once on disk, written immediately | Kept |
+
+If writing to disk fails, `Async` writes which have already returned may be lost. All later writes and `close()` then return an error until the database is reopened.
+
+### More operations
+
+- **Several keys for one value:** `write(keys, nkeys, data, len)`. Removing the value removes it for all of its keys, and `get_keys()` lists them.
+- **Callbacks:** `read()`, `write()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` must stay valid until then.
+- **Building a value in place:** `write()` accepts a function which fills in the buffer, avoiding a copy.
+- **Clearing the database:** `reinitialize()`.
+- **Checking the database:** `verify()` reads every value, and prints a line for each. It is slow.
+
+`hashdb.h` describes these in detail.
+
+### Options
+
+Pass these to `open()`, combined with `|`:
+
+- `HDB_CHECK_HASH`: check the hash of every value read from disk. Without it, hashes are only checked after a crash.
+- `HDB_READ_ONLY`: do not write to the disk. `write()` does not return an error in this mode, but the value is lost on `close()`.
+
+Set these on the `HashDB` before calling `open()`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `init_data_per_index_` | 16384 | Bytes of storage for each index entry, used when a database is created. **Lower it if your values average less than 16KB**, or writes will fail once the index is full. Each value uses at least 512 bytes. |
+| `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
+| `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |
+| `concurrency_` | 100 | Threads per slice for callbacks |
+
+## Tests
+
+| Program | Tests |
+|---|---|
+| `test_hashdb` | Basic operations |
+| `test_regress [name...]` | Regression tests, all or those named |
+| `test_crash [seconds [seed]]` | Random operations with simulated crashes, for 10 seconds by default |
+
+These use the current directory. Build one with, for example, `make test_regress`.
+
+## Design
+
+See [DESIGN.md](DESIGN.md) for the disk format, recovery and locking.
+
+## License
+
+Apache 2.0, see [LICENSE](LICENSE). The `blake3*` files are from [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), under CC0 or Apache 2.0.
