@@ -160,10 +160,11 @@ int Slice::might_exist(uint64_t key) {
   int b = ((uint32_t)key) % buckets;
   uint16_t tag = KEY2TAG(key);
   for (const auto &g : gen_) {
-    std::lock_guard<std::mutex> lock(g->mutex_);
-    if (const std::vector<Index> *la = g->lookaside_.find(key))
-      for (const Index &i : *la)
-        if (!i.next_) return 1;
+    IndexShard &shard = g->key_shard(key);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    if (const std::vector<LookasideEntry> *la = shard.lookaside.find(key))
+      for (auto &l : *la)
+        if (!l.index.next_) return 1;
     foreach_contiguous_element(g.get(), e, b, tmp) {
       Index *i = g->index(e);
       if (i->tag_ == tag && i->size_) {

@@ -23,7 +23,7 @@ ifndef PREFIX
 PREFIX=/usr/local
 endif
 
-.PHONY: all install test clean realclean
+.PHONY: all install test bench clean realclean
 
 OS_TYPE = $(shell uname -s | \
   awk '{ split($$1,a,"_"); printf("%s", a[1]);  }')
@@ -169,7 +169,7 @@ REGRESS_EXEC = test_regress
 CRASH_EXEC = test_crash
 endif
 
-ALL_SRCS = $(LIB_SRCS) $(TEST_LIB_SRCS) hashdb-cli.cc
+ALL_SRCS = $(LIB_SRCS) $(TEST_LIB_SRCS) hashdb-cli.cc bench_lookup.cc
 DEPEND_SRCS = $(ALL_SRCS)
 DEPS = $(ALL_SRCS:%.cc=%.d) $(LIB_CSRCS:%.c=%.d) $(LIB_SSRCS:%.S=%.d)
 
@@ -182,7 +182,7 @@ version.o: version.cc
 	$(CXX) $(CXXFLAGS) $(VERSIONCFLAGS) -c version.cc
 
 # rebuild if the flags may have changed
-$(LIB_OBJS) $(TEST_LIB_OBJS) hashdb-cli.o: Makefile
+$(LIB_OBJS) $(TEST_LIB_OBJS) hashdb-cli.o bench_lookup.o: Makefile
 
 %.o: %.c
 	$(CC) $(CFLAGS) $(BLAKE3_FLAGS) -c $< -o $@
@@ -205,6 +205,9 @@ $(CRASH_EXEC): test_crash.o $(LIB_OBJS)
 hashdb-cli: hashdb-cli.o $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) hashdb-cli.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
 
+bench_lookup: bench_lookup.o $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) bench_lookup.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
+
 LICENSE.i: LICENSE
 	rm -f LICENSE.i
 	cat $< | sed s/\"/\\\\\"/g | sed s/\^/\"/g | sed s/$$/\\\\n\"/g | sed 's/%/%%/g' > $@
@@ -218,8 +221,12 @@ test: $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
 	./$(REGRESS_EXEC)
 	./$(CRASH_EXEC)
 
+# not part of "test", uses all of the CPUs for about 15 seconds
+bench: bench_lookup
+	./bench_lookup
+
 clean:
-	\rm -f *.o *.d blake3/*.o blake3/*.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
+	\rm -f *.o *.d blake3/*.o blake3/*.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC) bench_lookup
 
 realclean: clean
 	\rm -f *.a *.orig *.rej svn-commit.tmp

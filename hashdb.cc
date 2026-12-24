@@ -412,8 +412,10 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
       for (uint32_t j = 0; j < d->nkeys_; j++) keys[j] = d->chain_[j].key_;
       r = g->write_remove(keys.data(), d->nkeys_, &dindex);
       if (r) return r;
-      for (int i = 0; i < (int)d->nkeys_; i++)
-        if (!g->delete_lookaside(keys[i], &iindex)) g->insert_lookaside(keys[i], &dindex);
+      for (uint64_t key : keys) {
+        std::lock_guard<std::mutex> shard_lock(g->key_shard(key).mutex);
+        if (!g->delete_lookaside(key, &iindex)) g->insert_lookaside(key, &dindex, nullptr);
+      }
       g->insert_log(keys.data(), d->nkeys_, &dindex);
       if (mode != SyncMode::Async)
         r = g->sync_upto(g->header_->write_serial_, mode == SyncMode::Sync ? hdb->sync_wait_msec_ : 0);
@@ -601,7 +603,7 @@ void hashdb_index_fullness(HashDB *dd) {
         assert(x < 17);
         fcount[x]++;
       }
-      lacount += g->lookaside_.count();
+      for (auto &shard : g->shard_) lacount += shard.lookaside.count();
     }
   }
   print("bcount: ");

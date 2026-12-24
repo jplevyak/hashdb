@@ -239,27 +239,34 @@ void Gen::snap_header() {
   sync_header_->write_position_ = committed_write_position_;
   sync_header_->write_serial_ = committed_write_serial_;
   sync_header_->phase_ = committed_phase_;
-  snap_total_ = committed_total_;
+  snap_total_ = committed_;
 }
 
 // Set the committed position, on starting a new pass over the data area dropping
 // the entries for the data which the previous pass has overwritten.
 void Gen::set_committed(uint64_t position, uint64_t serial, uint32_t phase) {
   if (phase != committed_phase_) {
+    // Readers do not have the lock.  They see the end of the pass until all of the sectors have been cleaned, as
+    // after that the entries from the pass before it would seem to be from this one.
     committed_write_position_ = data_size_;
-    for (int s = 0; s < sectors(); s++) clean_sector(s);
+    committed_ = ++committed_pass_ * data_size_;
+    for (int s = 0; s < sectors(); s++) clean_unlocked_sector(s);
+    if (header_->unverified_) header_->unverified_--;
   }
-  if (phase != committed_phase_ && header_->unverified_) header_->unverified_--;
   committed_write_position_ = position;
   committed_write_serial_ = serial;
   committed_phase_ = phase;
+  committed_ = committed_pass_ * data_size_ + position;
 }
 
-// Nothing is outstanding: everything up to the position in the header is on disk.
-void Gen::init_committed() {
+// Nothing is outstanding: everything up to the position in the header is on disk.  The pass must be even, and not 0 as
+// the entries may be for the one before.
+void Gen::init_committed(uint64_t pass) {
   committed_write_position_ = header_->write_position_;
   committed_write_serial_ = submitted_serial_ = synced_serial_ = header_->write_serial_;
   committed_phase_ = header_->phase_;
+  committed_pass_ = pass + committed_phase_;
+  committed_ = submitted_ = committed_pass_ * data_size_ + committed_write_position_;
 }
 
 void Gen::free_index() {
@@ -301,19 +308,29 @@ void Gen::alloc_index() {
 }
 
 void Gen::init_index() {
-  if (!opened_) alloc_index();  // otherwise it may be in use, and is the same size
-  memset(raw_index_, 0, index_size_);
+  if (!opened_) {  // otherwise it may be in use, and is the same size
+    alloc_index();
+    memset(raw_index_, 0, index_size_);
+  }
   memset(index_dirty_marks_, 1, index_parts_);
-  for (int s = 0; s < sectors(); s++) {
-    freelist_present(s) = 1;
-    freelist_head(s) = 0;
-    for (int i = 0; i < FREELIST_SIZE; i++) {
-      int e = overflow_element(s, i);
-      if (i != FREELIST_SIZE - 1)
-        index(e)->next_ = i + 1;
-      else
-        index(e)->next_ = i;  // terminate with self pointer
-    }
+  pending_inserts_.clear();
+  for (int i = 0; i < INDEX_LOCKS; i++) {
+    std::lock_guard<std::mutex> lock(shard_[i].mutex);
+    shard_[i].lookaside.clear();
+    for (int s = i; s < sectors(); s += INDEX_LOCKS) init_sector(s);
+  }
+}
+
+void Gen::init_sector(int s) {
+  memset((void *)index(sector_to_first_element(s)), 0, ATOMIC_WRITE_SIZE);
+  freelist_present(s) = 1;
+  freelist_head(s) = 0;
+  for (int i = 0; i < FREELIST_SIZE; i++) {
+    int e = overflow_element(s, i);
+    if (i != FREELIST_SIZE - 1)
+      index(e)->next_ = i + 1;
+    else
+      index(e)->next_ = i;  // terminate with self pointer
   }
 }
 
@@ -347,11 +364,9 @@ int Gen::reinit() {
   io_error_ = false;
   init_header();
   init_index();
-  init_committed();
-  lookaside_.clear();
-  pending_inserts_.clear();
-  total_ += data_size_;  // reads in progress are of data which is gone
-  committed_total_ = total_;
+  // Skip at least one entire pass, as reads in progress are of data which is gone.  Only after the index was cleared,
+  // as the old entries would seem to be for the pass which was skipped.
+  init_committed((submitted_ / data_size_ + 3) & ~1ull);
   reset_buffers();
   int r = checkpoint();
   for (auto &b : wbuf_) b.writing_ = 0;
@@ -362,7 +377,7 @@ int Gen::reinit() {
 
 // Start with empty buffers at the position in the header.
 void Gen::reset_buffers() {
-  const uint64_t none = std::numeric_limits<uint64_t>::max();  // short circuit test in Gen::read_data
+  const uint64_t none = std::numeric_limits<uint64_t>::max();  // short circuit test in Gen::begin_read
   for (auto &b : lbuf_) {
     b.offset_ = none;
     b.cur_ = b.start_ + sizeof(LogHeader);
@@ -568,13 +583,14 @@ int Gen::open() {
   // Start with an entire block, recovery may have stopped within one.
   header_->write_position_ = ROUND_TO(header_->write_position_, block_size());
   reset_buffers();
-  total_ = committed_total_ = 0;
   // Writes which were lost in a crash may have been followed by others which were not.  Skip serials so
   // that a later recovery can not continue from new data into these.
   header_->write_serial_ += RECOVERY_SERIAL_SKIP;
   if (!header_->clean_) header_->unverified_ = 2;
   if (!hdb()->read_only_) header_->clean_ = 0;
   init_committed();
+  // 2 includes what is written in this pass, 1 only the previous one.
+  verified_from_pass_ = committed_pass_ + header_->unverified_ - 1;
   if (checkpoint()) goto Lerror;
   opened_ = true;
   mutex_.unlock();
@@ -738,24 +754,21 @@ int Gen::save() {
   return checkpoint();
 }
 
-// Is the data being overwritten?  Unlike verify_offset() includes writes which have not completed.
-static bool is_overwritten(Gen *g, Index *i) {
-  uint64_t o = ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
-  if (g->header_->phase_ == i->phase_) return o + size_to_length(i->size_) > g->header_->write_position_;
-  return o < g->header_->write_position_;
+// Find the position of a record, as for Gen::submitted_, given the committed position.  Returns false if it is not
+// within the last data_size_ bytes before that, so has not been written or has been overwritten.
+static bool find_position(const Index &i, uint64_t committed, uint64_t data_size, uint64_t *position) {
+  uint64_t pass = committed / data_size;
+  if ((pass & 1) != i.phase_) pass--;
+  *position = pass * data_size + (uint64_t)i.offset_ * ATOMIC_WRITE_SIZE;
+  return *position + size_to_length(i.size_) <= committed && committed <= *position + data_size;
 }
 
+// The same with the lock, which avoids the division as this is used for the entire index.
 static int verify_offset(Gen *g, Index *i) {
-  if (i->size_) {
-    if (g->committed_phase_ == i->phase_) {
-      uint64_t o = ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE + size_to_length(i->size_);
-      if (g->committed_write_position_ < o) return -1;
-    } else {
-      uint64_t o = ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
-      if (g->committed_write_position_ > o) return -1;
-    }
-  }
-  return 0;
+  if (!i->size_) return 0;
+  uint64_t o = ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
+  if (g->committed_phase_ == i->phase_) return o + size_to_length(i->size_) <= g->committed_write_position_ ? 0 : -1;
+  return g->committed_write_position_ <= o ? 0 : -1;
 }
 
 static int verify_element(Gen *g, int e) {
@@ -784,7 +797,7 @@ void Gen::free() {
   free_header();
   free_index();
   free_bufs();
-  lookaside_.clear();
+  for (auto &s : shard_) s.lookaside.clear();
   pending_inserts_.clear();
 }
 
@@ -799,7 +812,7 @@ int Gen::close() {
 void Gen::complete_index_sync() {
   sync_part_ = 0;
   if (io_error_) return;
-  if (disk_total_ == committed_total_ && !log_position_ && !log_writing_) return;  // no changes
+  if (disk_total_ == committed_ && !log_position_ && !log_writing_) return;  // no changes
   mutex_.unlock();
   // the index and data must be durable before the header, and the header before anything is overwritten
   if (!datasync()) write_header(sync_header_);
@@ -881,7 +894,7 @@ static void *do_write_buffer(WriteBuffer *b) {
   // b->committed_write_position_ + g->data_offset_, b->committed_write_serial_, b->phase_, (int)((b->offset_ -
   // b->gen_->data_offset_)/512));
   g->set_committed(b->committed_write_position_, b->committed_write_serial_, b->committed_phase_);
-  g->committed_total_ = b->end_total_;
+  assert(g->committed_ == b->end_total_);
   if (ok)
     g->commit_buffer(b->start_, b->cur_);
   else
@@ -889,7 +902,7 @@ static void *do_write_buffer(WriteBuffer *b) {
   b->cur_ = b->start_;
   b->offset_ = b->next_offset_;
   b->phase_ = b->next_phase_;
-  b->next_offset_ = std::numeric_limits<unsigned long long>::max();  // short circuit test in Gen::read_data
+  b->next_offset_ = std::numeric_limits<unsigned long long>::max();  // short circuit test in Gen::begin_read
   b->writing_ = 0;
   g->write_condition_.notify_all();
   g->mutex_.unlock();
@@ -910,20 +923,23 @@ void Gen::write_buffer(int force_wrap) {
                  header_->write_serial_ - 1);
     w.cur_ += pad;
   }
-  total_ += w.cur_ - w.start_;
-
+  uint64_t total = submitted_ + (w.cur_ - w.start_);
   uint64_t new_write_position = header_->write_position_ + (w.cur_ - w.start_);
   assert(new_write_position <= data_size_);
   if (new_write_position > data_size_ || force_wrap) {
     if (new_write_position < data_size_) {
       w.pad_position_ = new_write_position;
-      total_ += data_size_ - new_write_position;
+      total += data_size_ - new_write_position;
     }
     header_->phase_ = (header_->phase_ + 1) & 1;
     header_->write_position_ = 0;
   } else
     header_->write_position_ = new_write_position;
-  w.end_total_ = total_;
+  assert(total % data_size_ == header_->write_position_ % data_size_);
+  w.end_total_ = total;
+  // Before it is written, so that a read which gets any of the new data finds that this has passed it.
+  submitted_ = total;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   w.committed_write_position_ = header_->write_position_;
   w.committed_write_serial_ = header_->write_serial_;
   w.committed_phase_ = header_->phase_;
@@ -1090,11 +1106,21 @@ void Gen::clean_sector(int s) {
   }
 }
 
+// As clean_sector(), when not holding the mutex of the shard.  Almost always there is nothing to do.
+void Gen::clean_unlocked_sector(int s) {
+  int first = sector_to_first_element(s);
+  for (int e = first; e < first + ELEMENTS_PER_SECTOR; e++)
+    if (verify_offset(this, index(e))) {  // or it is an old entry on the free list
+      std::lock_guard<std::mutex> lock(sector_shard(s).mutex);
+      return clean_sector(s);
+    }
+}
+
 void Gen::clean_index_part(int p) {
   int s = element_to_sector((INDEX_BYTES_PER_PART * p) / sizeof(Index));
   int ss = element_to_sector((INDEX_BYTES_PER_PART * (p + 1)) / sizeof(Index));
   if (ss > sectors()) ss = sectors();
-  for (int i = s; i < ss; i++) clean_sector(i);
+  for (int i = s; i < ss; i++) clean_unlocked_sector(i);
 }
 
 int Gen::check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recovery) {
@@ -1131,6 +1157,8 @@ int Gen::check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recove
 
 void Gen::commit_data(Data *d, int recovery) {
   for (uint32_t i = 0; i < d->nkeys_; i++) {
+    // Move it from the lookaside to the index at once, so that a reader does not miss it.
+    std::lock_guard<std::mutex> lock(key_shard(d->chain_[i].key_).mutex);
     if (d->remove_) {
       Index index;
       memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));  // may be unaligned
@@ -1154,6 +1182,7 @@ void Gen::commit_log_entry(LogEntry *e) {
   Index *index = e->index();
   uint64_t *keys = e->keys();
   for (uint32_t i = 0; i < e->nkeys_; i++) {
+    std::lock_guard<std::mutex> lock(key_shard(keys[i]).mutex);
     if (index->next_) {  // remove
       delete_key(keys[i], index->phase_, index->size_, index->offset_);
     } else {
@@ -1180,7 +1209,10 @@ void Gen::discard_buffer(uint8_t *start, uint8_t *end) {
     Data *d = (Data *)b;
     Index index(d->offset_, 0, d->size_, 0, d->phase_);
     if (d->remove_) memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));
-    for (uint32_t i = 0; i < d->nkeys_; i++) delete_lookaside(d->chain_[i].key_, &index);
+    for (uint32_t i = 0; i < d->nkeys_; i++) {
+      std::lock_guard<std::mutex> lock(key_shard(d->chain_[i].key_).mutex);
+      delete_lookaside(d->chain_[i].key_, &index);
+    }
     b += size_to_length(d->size_);
   }
 }
@@ -1373,7 +1405,7 @@ int Gen::check_index_space(uint64_t *key, int nkeys) {
   for (int i = 0; i < nkeys && !res; i++) {
     int s = bucket_to_sector(key_to_bucket(key[i]));
     if (sector_has_space(s)) continue;
-    clean_sector(s);  // reclaim entries for overwritten data
+    clean_unlocked_sector(s);  // reclaim entries for overwritten data
     if (!sector_has_space(s)) res = -1;
   }
   for (int i = 0; i < nkeys; i++) {
@@ -1383,14 +1415,14 @@ int Gen::check_index_space(uint64_t *key, int nkeys) {
   return res;
 }
 
-void Gen::insert_lookaside(uint64_t key, Index *i) {
-  lookaside_.put(key, *i);
+void Gen::insert_lookaside(uint64_t key, Index *i, const Data *d) {
+  key_shard(key).lookaside.put(key, *i, d);
   if (!i->next_) pending_inserts_[key_to_bucket(key)]++;
   debug_log_it(key, i, DEBUG_LOG_INSERT_LA);
 }
 
 int Gen::delete_lookaside(uint64_t key, Index *i) {
-  int r = lookaside_.del(key, *i);
+  int r = key_shard(key).lookaside.del(key, *i);
   if (r && !i->next_) {
     auto it = pending_inserts_.find(key_to_bucket(key));
     if (!--it->second) pending_inserts_.erase(it);
@@ -1436,15 +1468,46 @@ int Gen::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn
   Index index(d->offset_, KEY2TAG(*key), d->size_, 0, d->phase_);
   b->cur_ += l;
   insert_log(key, nkeys, &index);
-  for (int i = 0; i < nkeys; i++) insert_lookaside(key[i], &index);
+  for (int i = 0; i < nkeys; i++) {
+    std::lock_guard<std::mutex> lock(key_shard(key[i]).mutex);
+    insert_lookaside(key[i], &index, d);
+  }
   return 0;
+}
+
+// Call found(index, data) for each entry for the key, those in the lookaside first and for these with the data in the
+// write buffer.  Call with the lock or the mutex of the shard.
+template <typename F>
+void Gen::find_indexes(uint64_t key, F &&found) {
+  int b = key_to_bucket(key);
+  uint16_t tag = KEY2TAG(key);
+  const std::vector<LookasideEntry> *la = key_shard(key).lookaside.find(key);
+  if (la) {
+    bool any = false;
+    for (auto &l : *la)
+      if (!l.index.next_) {
+        any = true;
+        found(l.index, l.data);
+      }
+    if (any && hdb()->chain_collisions_) return;
+  }
+  auto check = [&](const Index &i) {
+    if (i.tag_ != tag || !i.size_) return;
+    if (la)
+      for (auto &l : *la)  // removed?
+        if (l.index.next_ && l.index.offset_ == i.offset_ && l.index.phase_ == i.phase_) return;
+    found(i, nullptr);
+  };
+  foreach_contiguous_element(this, e, b, tmp) check(*index(e));
+  foreach_overflow_element(this, e, b, tmp) check(*index(e));
 }
 
 void Gen::chain_keys_for_write(Data *d) {
   for (uint32_t i = 0; i < d->nkeys_; i++) {
-    std::vector<Index> rd;
-    find_indexes(d->chain_[i].key_, rd);
-    if (rd.size()) d->chain_[i].next_ = rd[0];
+    Index &next = d->chain_[i].next_;  // the first, if any
+    find_indexes(d->chain_[i].key_, [&](const Index &i, const Data *) {
+      if (!next.size_) next = i;
+    });
   }
 }
 
@@ -1498,56 +1561,85 @@ bool add_hit(Data *d, uint64_t key, std::vector<HashDB::Extent> &hit) {
   return true;
 }
 
-int Gen::read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit) {
-  return add_hit(read_data(i), key, hit) ? 0 : -1;
-}
-
 Data *Gen::read_data(Index *i) {
   DataRead r = begin_read(i);
   if (!r.from_disk) return r.data;
   mutex_.unlock();
   read_from_disk(r);
+  Data *d = finish_read(r);
   mutex_.lock();
-  return finish_read(r);
+  return d;
 }
 
-// Reading a record is in three parts, so that the lock is not held while waiting for the disk.  First, with the lock,
-// find where it is.  If it is not on disk then that is all, and the result is in "data".
+// Reading a record is in three parts, so that no mutex is held while waiting for the disk.  First find where it is. If
+// it is not on disk then that is all, and the result is in "data".
+//
+// This one is for an entry which was not just found in the index or lookaside, and needs the lock.
 DataRead Gen::begin_read(Index *i) {
-  DataRead r;
-  r.index = *i;
   uint32_t l = size_to_length(i->size_);
   uint64_t o = data_offset_ + ((uint64_t)i->offset_) * ATOMIC_WRITE_SIZE;
-  r.unverified = header_->unverified_ > (i->phase_ == committed_phase_ ? 1 : 0);
-  for (int x = 0; x < WRITE_BUFFERS; x++) {
-    if (wbuf_[x].phase_ != i->phase_) continue;  // it will overwrite this data, which is still on disk
-    if (wbuf_[x].offset_ <= o && o + l <= wbuf_[x].offset_ + (wbuf_[x].cur_ - wbuf_[x].start_)) {
-      // Has not been read from disk so there is no need to check the hash, which might be being set.
-      uint8_t *b = wbuf_[x].start_ + (o - wbuf_[x].offset_);
-      r.buf = new_aligned(l);
-      Data *d = (Data *)r.buf;
-      memcpy(r.buf, b, offsetof(Data, hash_));
-      memset(d->hash_, 0, sizeof(d->hash_));
-      memcpy((void *)d->chain_, b + offsetof(Data, chain_), l - offsetof(Data, chain_));
-      r.data = check_read(r);
-      return r;
-    }
+  for (auto &b : wbuf_) {
+    if (b.phase_ != i->phase_) continue;  // it will overwrite this data, which is still on disk
+    if (b.offset_ <= o && o + l <= b.offset_ + (b.cur_ - b.start_))
+      return begin_buffer_read(*i, (Data *)(b.start_ + (o - b.offset_)));
   }
-  if (verify_offset(this, i) || is_overwritten(this, i)) {
+  DataRead r = begin_disk_read(*i);
+  if (r.from_disk) r.buf = new_aligned(r.bytes);
+  return r;
+}
+
+// Begin all the reads for a key, without the lock.
+void Gen::begin_read(uint64_t key, std::vector<DataRead> &reads) {
+  size_t first = reads.size();
+  __builtin_prefetch(index(bucket_to_first_element(key_to_bucket(key))));  // not while holding the mutex
+  {
+    std::lock_guard<std::mutex> lock(key_shard(key).mutex);
+    find_indexes(key, [&](const Index &i, const Data *d) {
+      reads.push_back(d ? begin_buffer_read(i, d) : begin_disk_read(i));
+    });
+  }
+  for (; first < reads.size(); first++)
+    if (reads[first].from_disk) reads[first].buf = new_aligned(reads[first].bytes);
+}
+
+// Copy a record from a write buffer, which must not be reused meanwhile: call with the lock, or if there is an entry
+// for it in the lookaside with the mutex for that.
+DataRead Gen::begin_buffer_read(const Index &i, const Data *b) {
+  DataRead r;
+  r.index = i;
+  uint32_t l = size_to_length(i.size_);
+  r.buf = new_aligned(l);
+  // Has not been read from disk so there is no need to check the hash, which might be being set.
+  Data *d = (Data *)r.buf;
+  memcpy(r.buf, (const void *)b, offsetof(Data, hash_));
+  memset(d->hash_, 0, sizeof(d->hash_));
+  memcpy((void *)d->chain_, (const char *)b + offsetof(Data, chain_), l - offsetof(Data, chain_));
+  r.data = check_read(r);
+  return r;
+}
+
+// The buffer is to be allocated by the caller.  Call with the lock, or the mutex with which the entry was found in the
+// index: the committed position must not start another pass before this has been loaded, see set_committed().
+DataRead Gen::begin_disk_read(const Index &i) {
+  DataRead r;
+  r.index = i;
+  // It may also have been overwritten by a write which has not completed.
+  if (!find_position(i, committed_, data_size_, &r.position) || submitted_ > r.position + data_size_) {
     if (STALE_INDEX_RESULT)
-      hdb()->warn("state index entry, slice %d generation %d offset %lld", slice_->islice_, igen_, o);
+      hdb()->warn("state index entry, slice %d generation %d offset %lld", slice_->islice_, igen_,
+                  (long long)i.offset_ * ATOMIC_WRITE_SIZE);
     return r;
   }
+  r.unverified = r.position / data_size_ < verified_from_pass_;
   // Read entire blocks.
+  uint64_t o = data_offset_ + ((uint64_t)i.offset_) * ATOMIC_WRITE_SIZE;
   r.start = ROUND_DOWN(o, block_size());
-  r.bytes = ROUND_TO(o + l, block_size()) - r.start;
-  r.total = total_;
-  r.buf = new_aligned(r.bytes);
+  r.bytes = ROUND_TO(o + size_to_length(i.size_), block_size()) - r.start;
   r.from_disk = true;
   return r;
 }
 
-// Second, without the lock.
+// Second, read it.
 void Gen::read_from_disk(DataRead &r) {
   loaded(r, pread(slice_->fd_, r.buf, r.bytes, (off_t)r.start) == (ssize_t)r.bytes);
 }
@@ -1562,14 +1654,16 @@ void Gen::loaded(DataRead &r, bool ok) {
   if (hdb()->check_hash_ || r.unverified) r.hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
 }
 
-// Third, with the lock again: was it overwritten?
+// Third, was it overwritten?  This needs no lock.
 Data *Gen::finish_read(DataRead &r) {
   if (!r.ok) {
     delete_aligned(r.buf);
     return (Data *)BAD_DATA;
   }
-  // The data was intact when the read started, and after an entire pass the position would be valid again.
-  if (verify_offset(this, &r.index) || is_overwritten(this, &r.index) || total_ - r.total >= data_size_) {
+  // The data was intact when the read started.  If any of it is from a later write, then the position was changed
+  // before that began.  The data arrived through the disk, so a fence is needed for this to be loaded after it.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (submitted_ > r.position + data_size_) {
     delete_aligned(r.buf);
     return nullptr;
   }
@@ -1597,71 +1691,34 @@ Lreturn:
   return nullptr;
 }
 
-// For BatchReader, begin all the reads for a key.  Call without the lock.
-void Gen::begin_read(uint64_t key, std::vector<DataRead> &reads) {
-  std::vector<Index> rd;
-  std::lock_guard<std::mutex> lock(mutex_);
-  find_indexes(key, rd);
-  for (auto &i : rd) reads.push_back(begin_read(&i));
-}
-
 // For BatchReader, after reading from the disk.  If that failed try again without io_uring, which may not be supported
-// by the file system, and can return part of the data.  Call without the lock.
+// by the file system, and can return part of the data.
 Data *Gen::end_read(DataRead &r, bool ok) {
   if (ok)
     loaded(r, true);
   else
     read_from_disk(r);
-  std::lock_guard<std::mutex> lock(mutex_);
   return finish_read(r);
-}
-
-void Gen::find_indexes(uint64_t key, std::vector<Index> &rd) {
-  int b = ((uint32_t)key) % buckets_;
-  uint16_t tag = KEY2TAG(key);
-  std::vector<Index> del;
-  if (const std::vector<Index> *la = lookaside_.find(key))
-    for (const Index &i : *la) (i.next_ ? del : rd).push_back(i);
-  if (!rd.size() || !hdb()->chain_collisions_) {
-    foreach_contiguous_element(this, e, b, tmp) {
-      Index *i = index(e);
-      if (i->tag_ != tag || !i->size_) continue;
-      unsigned int x = 0;
-      for (; x < del.size(); x++)
-        if (del[x].offset_ == i->offset_ && del[x].phase_ == i->phase_) break;
-      if (x == del.size()) rd.push_back(*i);
-    }
-    foreach_overflow_element(this, e, b, tmp) {
-      Index *i = index(e);
-      if (i->tag_ != tag || !i->size_) continue;
-      unsigned int x = 0;
-      for (; x < del.size(); x++)
-        if (del[x].offset_ == i->offset_ && del[x].phase_ == i->phase_) break;
-      if (x == del.size()) rd.push_back(*i);
-    }
-  }
 }
 
 int Gen::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
   bool error = false;
   size_t before = hit.size();
-  std::vector<Index> rd;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    find_indexes(key, rd);
-    for (size_t x = 0; x < rd.size(); x++) error = read_element(&rd[x], key, hit) || error;
+  std::vector<DataRead> reads;
+  begin_read(key, reads);
+  for (auto &r : reads) {
+    if (r.from_disk) read_from_disk(r);
+    error = !add_hit(r.from_disk ? finish_read(r) : r.data, key, hit) || error;
   }
   if (error) return -1;
   return hit.size() > before ? 0 : 1;
 }
 
 int Gen::next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit) {
-  int r = 0;
   for (uint32_t i = 0; i < d->nkeys_; i++) {
     if (d->chain_[i].key_ == key && d->chain_[i].next_.size_) {
       std::lock_guard<std::mutex> lock(mutex_);
-      r = read_element(&d->chain_[i].next_, key, hit) | r;
-      return r;
+      return add_hit(read_data(&d->chain_[i].next_), key, hit) ? 0 : -1;
     }
   }
   return 0;

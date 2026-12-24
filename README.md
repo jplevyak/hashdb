@@ -104,7 +104,7 @@ If writing to disk fails, `Async` writes which have already returned may be lost
 
 ### More operations
 
-- **Several keys for one value:** `write(keys, nkeys, data, len)`. Removing the value removes it for all of its keys, and `get_keys()` lists them.
+- **Several keys for one value:** `write(keys, nkeys, data, len)`. Removing the value removes it for all of its keys, and `get_keys()` lists them. Until `write()` or `remove()` returns, other threads may see the change for only some of the keys.
 - **Reading many keys:** `read(keys, callback)` is the fastest way for one thread to read a lot. It returns immediately, and calls the callback once for each key, from other threads and in any order. The callback must be quick, and must not block or wait for other reads. This uses io_uring on Linux 5.6 or later, and otherwise the thread pool, for example in containers which block io_uring.
 
   ```cpp
@@ -147,6 +147,8 @@ Set these on the `HashDB` before calling `open()`:
 | `test_crash [seconds [seed]]` | Random operations with simulated crashes, for 10 seconds by default |
 
 These use the current directory. Build one with, for example, `make test_regress`.
+
+`make bench` measures how lookups scale with the number of threads. It takes about 15 seconds, and uses all of the CPUs.
 
 ## Design
 

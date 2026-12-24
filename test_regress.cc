@@ -1087,6 +1087,251 @@ static void read_many_errors() {
   check(0, 0);
 }
 
+// Reads take only the mutex for part of the index.  With that taken for all of the generation, these must complete.
+static void reads_without_lock() {
+  auto db = open_db();
+  CHECK(!put(db.get(), 1, "disk", Mode::Flush) && !put(db.get(), 2, "buffered"));
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  std::lock_guard<std::mutex> lock(g->mutex_);
+  std::thread([&] {
+    CHECK(has(db.get(), 1, "disk") && has(db.get(), 2, "buffered") && get(db.get(), 3) == 1);
+    auto r = get_many(db.get(), {1, 2, 3});
+    CHECK(r[0].result == 0 && r[1].result == 0 && r[2].result == 1);
+    CHECK(r[0].values[0] == "disk" && r[1].values[0] == "buffered");
+  }).join();
+}
+
+// A key which exists must always be found, once, while others in the same few sectors are written and removed so that the
+// entries move from the lookaside to the index, and from the overflow lists to the buckets.
+static void never_missed() {
+  auto db = HashDB::create();
+  db->write_buffer_size_ = 64 << 10;
+  db->init_data_per_index_ = 1024;
+  CHECK(!db->slice(".", 256 << 20) && !db->open());
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  const uint64_t SECTORS = 4, PER_BUCKET = 10, SLOTS = 2 * SECTORS * PER_BUCKET, WRITERS = 3, FIRST = g->submitted_;
+  std::atomic<uint64_t> live[SLOTS] = {};  // the key which exists for each
+  // For the first two buckets of the first sectors, with more than fit in the bucket.
+  auto key = [&](uint64_t slot, uint64_t n) {
+    uint64_t bucket = slot % SECTORS * BUCKETS_PER_SECTOR + slot / SECTORS % 2;
+    return (n * SLOTS + slot + 1) << 48 | bucket;
+  };
+  auto value = [](uint64_t k) { return std::string(100 + (k >> 48) % 7 * 300, 'a' + ((k >> 48) + k) % 26); };
+  std::atomic<int> running{0};
+  std::atomic<uint64_t> checked{0}, replaced{0};
+  std::vector<std::thread> threads;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  for (uint64_t t = 0; t < WRITERS; t++) {
+    running++;
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      for (uint64_t i = 0; std::chrono::steady_clock::now() < deadline; i++) {
+        if (g->submitted_ - FIRST > g->data_size_ / 4 * 3) break;  // before any are overwritten
+        uint64_t slot = rng() % (SLOTS / WRITERS) * WRITERS + t, old = live[slot], k = key(slot, i % 800);
+        live[slot] = 0;
+        if (old) {
+          Hits hits;
+          CHECK(!db->read(old, hits) && hits.size() == 1);
+          CHECK(!db->remove(hits[0].data, i % 64 ? Mode::Async : Mode::Flush));
+          db->free_chunk(hits[0].data);
+          CHECK(get(db.get(), old) == 1);
+          replaced++;
+        }
+        // Full only until the removes have been written, unless entries are lost.
+        for (int tries = 0; put(db.get(), k, value(k)); tries++) {
+          CHECK(tries < 20);
+          CHECK(!put(db.get(), rng() | 1 << 16, "", Mode::Flush));
+        }
+        live[slot] = k;
+        CHECK(has(db.get(), k, value(k)));
+        // to other sectors, so that buffers are written
+        CHECK(!put(db.get(), 1000 + i * WRITERS + t, std::string(8000, 'f')));
+      }
+      running--;
+    });
+  }
+  auto check = [&](uint64_t slot, uint64_t k, const std::vector<std::string> &values) {
+    if (live[slot] != k) return;  // it may have been removed
+    CHECK(values.size() == 1 && values[0] == value(k));
+    checked++;
+  };
+  for (int t = 0; t < 4; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(100 + t);
+      while (running) {
+        uint64_t slot = rng() % SLOTS, k = live[slot];
+        if (!k) continue;
+        if (t < 2) {
+          Hits hits;
+          CHECK(db->read(k, hits) >= 0);
+          std::vector<std::string> values;
+          for (auto &h : hits) {
+            values.emplace_back((char *)h.data, h.len);
+            db->free_chunk(h.data);
+          }
+          check(slot, k, values);
+        } else if (t == 2) {
+          bool r = ((HDB *)db.get())->slice_[0]->might_exist(k);
+          CHECK(r || live[slot] != k);
+        } else {
+          std::vector<uint64_t> slots, keys;
+          for (uint64_t j = 0; j < SLOTS; j++)
+            if ((k = live[j])) {
+              slots.push_back(j);
+              keys.push_back(k);
+            }
+          auto r = get_many(db.get(), keys);
+          for (size_t j = 0; j < keys.size(); j++) check(slots[j], keys[j], r[j].values);
+        }
+      }
+    });
+  for (auto &t : threads) t.join();
+  CHECK(checked > 100 && replaced > 100);
+  CHECK(!db->close());
+}
+
+// Reads while many passes are written: recent values must be found, and those being overwritten either whole or not.
+static void read_while_wrapping() {
+  auto db = HashDB::create();
+  db->write_buffer_size_ = 256 << 10;
+  db->init_data_per_index_ = 512;
+  CHECK(!db->slice(".", 16 << 20) && !db->open());
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  const uint64_t LEN = 6000, N = g->data_size_ / size_to_length(length_to_size(LEN + 92));  // at most, in a pass
+  const uint64_t FIRST_PASS = g->submitted_ / g->data_size_;
+  auto key = [](uint64_t i) { return (i + 1) * 0x9E3779B97F4A7C15ull; };
+  auto value = [&](uint64_t i) { return std::string(LEN, 'a' + i % 23); };
+  std::atomic<uint64_t> next{0};
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> hits{0}, misses{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      while (!stop) {
+        uint64_t n = next, back = rng() % (N + N / 8);
+        if (back >= n) continue;
+        uint64_t i = n - 1 - back;
+        std::string v;
+        int r = get(db.get(), key(i), &v);
+        CHECK(r == 1 || (!r && v == value(i)));
+        CHECK(!r || next - i > N / 2);  // otherwise it has not been overwritten
+        (r ? misses : hits)++;
+      }
+    });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  auto enough = [&] { return hits && misses && g->submitted_ / g->data_size_ > FIRST_PASS + 2; };
+  for (; !enough() || (next < 40 * N && std::chrono::steady_clock::now() < deadline); next++)
+    CHECK(!put(db.get(), key(next), value(next)));
+  stop = true;
+  for (auto &t : threads) t.join();
+  CHECK(!db->close());
+}
+
+// The entry in the index for a key with one value on disk.
+static Index index_entry(Gen *g, uint64_t key) {
+  std::vector<DataRead> reads;
+  g->begin_read(key, reads);
+  CHECK(reads.size() == 1 && reads[0].from_disk);
+  delete_aligned(reads[0].buf);
+  return reads[0].index;
+}
+
+// Write till the position is in the first part of the next pass.
+static void next_pass(HashDB *db, uint64_t *key) {
+  Gen *g = ((HDB *)db)->slice_[0]->gen_[0].get();
+  uint64_t pass = g->submitted_ / g->data_size_;
+  while (g->submitted_ / g->data_size_ == pass) CHECK(!put(db, (*key)++, std::string(100000, 'n'), Mode::Flush));
+  CHECK(g->submitted_ / g->data_size_ == pass + 1 && g->submitted_ % g->data_size_ < g->data_size_ / 4);
+}
+
+// Starting a pass removes the entries from two passes before, which would then seem to be from the new one.  Stop it
+// before it has done this for a key: a read must not take the entry for a new one.
+static void read_while_cleaning() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  CHECK(!put(db.get(), 1, "old", Mode::Flush));
+  Index i = index_entry(g, 1);
+  std::unique_lock<std::mutex> shard_lock(g->key_shard(1).mutex);
+  uint64_t start = g->committed_;
+  std::thread t([&] {
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    g->set_committed(0, g->committed_write_serial_, 1);  // it has not been overwritten yet
+    g->submitted_ = start + 2 * g->data_size_;
+    g->set_committed(g->data_size_ / 2, g->committed_write_serial_, 0);
+  });
+  while (g->submitted_ == start) usleep(100);
+  usleep(100000);
+  CHECK(!g->begin_disk_read(i).from_disk);
+  shard_lock.unlock();
+  t.join();
+  CHECK(get(db.get(), 1) == 1);
+  db.release();  // its state is no longer valid
+}
+
+// A read which finds the entry before reinitialize() has removed it, and ends after that.
+static void reinitialize_during_read() {
+  uint64_t n = 1000;
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  for (int phase = 0; phase < 2; phase++) {
+    if (phase) next_pass(db.get(), &n);
+    CHECK(!put(db.get(), 1, "old", Mode::Flush));
+    Index i = index_entry(g, 1);
+    CHECK((int)i.phase_ == phase);
+    std::unique_lock<std::mutex> shard_lock(g->key_shard(1).mutex);
+    std::thread t([&] { CHECK(!db->reinitialize()); });
+    usleep(100000);
+    DataRead r = g->begin_disk_read(i);
+    shard_lock.unlock();
+    if (r.from_disk) {
+      r.buf = new_aligned(r.bytes);
+      g->read_from_disk(r);
+      t.join();
+      CHECK(!g->finish_read(r));
+    } else
+      t.join();
+    CHECK(get(db.get(), 1) == 1);
+  }
+  CHECK(!db->close());
+}
+
+// After a crash, what was written up to the end of that pass is verified, also if closed and opened since.
+static void unverified_after_crash() {
+  crash_after([] {
+    auto db = open_db(1024);
+    CHECK(!put(db.get(), 1, "one", Mode::Flush) && !put(db.get(), 2, "two", Mode::Flush));
+    db.release();
+  });
+  uint64_t n = 1000;
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  auto unverified = [&](uint64_t key) { return g->begin_disk_read(index_entry(g, key)).unverified; };
+  CHECK(!put(db.get(), 3, "three", Mode::Flush));
+  CHECK(unverified(1) && unverified(2) && unverified(3));
+  // Damage one of the values.
+  off_t o = g->data_offset_ + (uint64_t)index_entry(g, 1).offset_ * ATOMIC_WRITE_SIZE;
+  int fd = open("s0/hashdb.data", O_RDWR);
+  CHECK(fd >= 0 && pwrite(fd, "x", 1, o + sizeof(Data) + sizeof(DataFooter)) == 1);
+  CHECK(!fsync(fd) && !posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED));
+  ::close(fd);
+  CHECK(get(db.get(), 1) == 1 && has(db.get(), 2, "two"));
+  while (g->submitted_ % g->data_size_ < g->data_size_ / 2) CHECK(!put(db.get(), n++, std::string(100000, 'f')));
+  CHECK(!put(db.get(), 5, "five", Mode::Flush));
+  next_pass(db.get(), &n);
+  CHECK(!put(db.get(), 6, "six", Mode::Flush));
+  CHECK(unverified(5) && !unverified(6));
+  CHECK(!db->close());
+  db = open_db(1024);
+  g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  CHECK(unverified(5) && !unverified(6));
+  while (g->submitted_ % g->data_size_ < g->data_size_ / 2) CHECK(!put(db.get(), n++, std::string(100000, 'f')));
+  CHECK(!put(db.get(), 7, "seven", Mode::Flush));
+  next_pass(db.get(), &n);
+  CHECK(!unverified(7));
+  CHECK(!db->close());
+}
+
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
     T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
@@ -1098,6 +1343,8 @@ static const std::map<std::string, void (*)()> tests = {
     T(read_before_overwrite), T(hashes), T(blake3_vectors), T(read_only), T(too_large),
     T(read_many),         T(read_many_errors), T(overwritten_before_submit), T(overwritten_after_submit),
     T(overwritten_torn),    T(new_file),
+    T(reads_without_lock), T(never_missed), T(read_while_wrapping),
+    T(read_while_cleaning), T(reinitialize_during_read), T(unverified_after_crash),
 #undef T
 };
 

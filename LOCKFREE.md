@@ -1,16 +1,45 @@
 # Proposal: reading the index without the lock
 
-Status: proposal, nothing here is implemented.
+Status: steps 1 and 2 are done, step 3 is not. The sections from "Is it worth doing?" on are the proposal as it was before these, other than where noted.
 
 ## Summary
 
-Every read takes `Gen::mutex_`, once to look up the key and again after reading from disk. This does not limit reads from disk, but it does limit lookups which need no disk read: these get slower as threads are added.
+Every read took `Gen::mutex_`, once to look up the key and again after reading from disk. This did not limit reads from disk, but it did limit lookups which need no disk read: these got slower as threads were added.
 
-Atomic access to the `Index` entries is possible and cheap, but is not enough on its own, as a lookup depends on several things which change together. This describes what else is needed, and proposes doing it in steps:
+Atomic access to the `Index` entries is possible and cheap, but is not enough on its own, as a lookup depends on several things which change together. This describes what else is needed, in steps:
 
-1. Make the write position atomic, so that a read need not take the lock again after the disk.
-2. Split the lock for the index and lookaside by index sector. This is ordinary locking, and gets most of the benefit.
-3. Only if that is not enough, replace the split locks for readers with a version counter for each sector (a seqlock).
+1. **Done:** make the write position atomic, so that a read need not take the lock again after the disk.
+2. **Done:** split the lock for the index and lookaside by index sector. This is ordinary locking.
+3. **Not done:** replace the split locks for readers with a version counter for each sector (a seqlock).
+
+## Results of steps 1 and 2
+
+From `make bench`, before and after, in thousands of lookups/s. On the same CPU, with one slice unless noted. Medians of three runs, with other jobs using part of the CPU.
+
+| Threads | Missing keys, before | after | Values in a write buffer, before | after |
+|---|---|---|---|---|
+| 1 | 28,380 | 27,483 | 6,763 | 5,872 |
+| 2 | 9,119 | 23,386 | 3,343 | 8,920 |
+| 4 | 7,088 | 34,390 | 2,464 | 15,750 |
+| 8 | 7,111 | 58,222 | 2,420 | 27,780 |
+| 16 | 6,421 | 109,622 | 2,194 | 44,314 |
+| 32 | 5,101 | 158,550 | 1,812 | 55,339 |
+
+| 8 threads looking up missing keys | Before | After |
+|---|---|---|
+| 2 others writing | 2,077 | 44,492 |
+| 4 slices | 2,986 | 15,326 |
+
+- **One thread is slightly slower**, as each lookup now also selects the mutex: about 3% for missing keys, and 13% for values in a write buffer.
+- **Only reads from disk:** the same.
+- **Only writes:** the same, within the noise.
+- **8 threads reading from disk with 2 writing flat out:** 13% fewer reads/s and 7% fewer writes/s in one set of nine runs, but these vary a lot. All of the extra time is spent in the drive. Making reads wait for `Gen::mutex_` again, and changing nothing else, restored both. So the lock had been limiting how much the drive was given to do at once, which this drive is better with.
+
+Differences from the proposal below:
+
+- Values in a write buffer are copied while holding the mutex for the sector, the option at the end of step 2. An entry in the lookaside has a pointer to its record, so the position and phase of the buffers are not needed.
+- `set_committed()` only takes the mutex for the sectors which have something to clean.
+- On starting a pass, `committed_` is set to the end of the previous one until all sectors have been cleaned. Otherwise entries from two passes before would seem to be from the new one.
 
 ## Is it worth doing?
 
@@ -168,13 +197,13 @@ A mistake would be a key which is occasionally not found, or the wrong data, und
 
 ## Testing
 
-- **First add the benchmark above to the repository**, and record the results before each step.
+- **The benchmark** is `bench_lookup.cc`. Record the results before and after step 3.
 - **Existing tests:** `test_regress` and `test_crash` with ASan and TSan, with 512 byte and 4KB sectors.
-- **A stress test** for keys which must always be found: a set of keys which are never removed, in the same few sectors as others which are constantly written and removed so that entries move to and from the overflow lists. Any miss is a failure.
-- **Tests with a function called in the middle of a lookup**, as is done now in the middle of a read: change the sector there, and check that the reader retries.
-- **Break it on purpose:** without checking the version, without `pending`, and with the position and phase loaded separately, the tests must fail.
+- **Stress tests**, both in `test_regress`: `never_missed`, for keys which must be found while entries move between the lookaside, the buckets and the overflow lists, and `read_while_wrapping`, for reads while many passes are written.
+- **Tests of a single moment:** `reads_without_lock`, `read_while_cleaning`, `reinitialize_during_read` and `unverified_after_crash`, and the `overwritten_*` tests.
+- **Break it on purpose.** This was done for steps 1 and 2 in ten ways, such as not holding the mutex while moving an entry, or not checking the position after a read. The tests found eight, and the other two (cleaning a sector, or copying from a write buffer, without the mutex) were only found with ThreadSanitizer. So run the tests with that after changing the locking. For step 3 also try without checking the version, and without `pending`.
 - **For step 3**, check the reader and writer with a tool which explores the orders allowed by the C++ memory model, such as GenMC or Relacy.
 
 ## Recommendation
 
-Do nothing until there is a workload which needs it. Then do steps 1 and 2, which use ordinary locks other than for the position, and measure. Step 3 has the best numbers, but the hardest mistakes to find, and is unlikely to be needed.
+Leave it here. With steps 1 and 2 a lookup without the disk is no longer much of a limit, and all of the locking can be checked with ThreadSanitizer. Step 3 has the best numbers, but the hardest mistakes to find.

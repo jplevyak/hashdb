@@ -19,11 +19,19 @@ class WriteBuffer {
   uint64_t pad_position_{0};
   uint64_t committed_write_position_{0};
   uint64_t committed_write_serial_{0};
-  uint64_t end_total_{0};  // Gen::total_ at the end of this buffer
+  uint64_t end_total_{0};  // Gen::submitted_ at the end of this buffer
   uint64_t sequence_{0};   // order of submission
   ssize_t result_{0};
 
   void init(Gen *g, int i);
+};
+
+// The sectors of the index with the same number modulo INDEX_LOCKS, and the lookaside for the keys in these.
+// Changing either needs both Gen::mutex_ and this mutex, so reading them needs only one of the two.
+// Take Gen::mutex_ first, and only one of these at a time.
+struct alignas(128) IndexShard {
+  std::mutex mutex;
+  LookasideCache lookaside;
 };
 
 // A read of a record in progress, see Gen::begin_read().
@@ -31,7 +39,7 @@ struct DataRead {
   Index index;
   void *buf{nullptr};
   uint64_t start{0}, bytes{0};  // entire blocks, to read from disk
-  uint64_t total{0};            // Gen::total_ when it began
+  uint64_t position{0};         // of the record, as Gen::submitted_
   bool from_disk{false};
   bool unverified{false};  // it may have been overwritten before a crash
   bool ok{true}, hash_ok{true};
@@ -62,23 +70,23 @@ class Gen {
   Index *index(int e) { return &((Index *)raw_index_)[e]; }
   uint8_t *index_dirty_marks_{nullptr};
   uint8_t *sync_buffer_{nullptr};
-  int syncing_{0};
   void dirty_sector(int s) { index_dirty_marks_[s / (INDEX_BYTES_PER_PART / ATOMIC_WRITE_SIZE)] = 1; }
   int is_marked_part(int p) { return index_dirty_marks_[p]; }
   void unmark_part(int p) { index_dirty_marks_[p] = 0; }
 
-  WriteBuffer lbuf_[LOG_BUFFERS];
+  // From here on changed often, so not in the same cache line as the above which every read uses.
+  alignas(128) WriteBuffer lbuf_[LOG_BUFFERS];
   WriteBuffer wbuf_[WRITE_BUFFERS];
   uint32_t cur_log_{0};
   uint32_t cur_write_{0};
   uint64_t log_position_{0};
-  LookasideCache lookaside_;
-  std::unordered_map<int, int> pending_inserts_;  // uncommitted inserts (in lookaside_) by bucket
+  std::unordered_map<int, int> pending_inserts_;  // uncommitted inserts (in the lookaside) by bucket
   std::atomic<bool> io_error_{false};             // sticky: a write to disk failed, no more are accepted
   bool opened_{false};
 
   std::condition_variable write_condition_;
-  std::mutex mutex_;
+  std::mutex mutex_;  // not taken by reads
+  int syncing_{0};
   int sync_part_{0};
   uint64_t committed_write_position_{0};
   uint64_t committed_write_serial_{0};
@@ -90,9 +98,17 @@ class Gen {
   int fsyncing_{0};     // a sync_upto() is in progress
   int log_writing_{0};  // a log write is in progress
   uint64_t write_sequence_{0};
-  // Bytes written to the data area since open(), including padding: as submitted, committed, of sync_header_, and
-  // of the header on disk.
-  uint64_t total_{0}, committed_total_{0}, snap_total_{0}, disk_total_{0};
+  // The write position as a number which only increases: pass * data_size_ + position, where the phase is pass & 1.
+  // Of sync_header_ and of the header on disk.
+  uint64_t snap_total_{0}, disk_total_{0};
+  uint64_t committed_pass_{0};
+  // Records from passes before this may have been overwritten before a crash, see Header::unverified_.
+  uint64_t verified_from_pass_{0};
+  // Likewise as given to the I/O pool to write, and as written and indexed.  Changed with the lock, read without.
+  alignas(128) std::atomic<uint64_t> submitted_{0};
+  std::atomic<uint64_t> committed_{0};
+  IndexShard shard_[INDEX_LOCKS];
+
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
   HDB *hdb();
@@ -107,7 +123,7 @@ class Gen {
   void free_header();
   void snap_header();
   void set_committed(uint64_t position, uint64_t serial, uint32_t phase);
-  void init_committed();
+  void init_committed(uint64_t pass = 2);
   void alloc_index();
   void init_index();
   int load_index();
@@ -131,7 +147,7 @@ class Gen {
   int verify();
   int close();
 
-  // These, as most functions here, are called with the lock held and may release it while waiting.
+  // These, as most functions here other than for reads, are called with the lock held and may release it while waiting.
   void wait();
   void commit_upto(uint64_t serial);
   int sync_upto(uint64_t serial, int wait_msec = 0);
@@ -152,9 +168,10 @@ class Gen {
   int next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit);
   int write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer);
   int write_remove(uint64_t *key, int nkeys, Index *i);
-  int read_element(Index *i, uint64_t key, std::vector<HashDB::Extent> &hit);
   Data *read_data(Index *i);
   DataRead begin_read(Index *i);
+  DataRead begin_buffer_read(const Index &i, const Data *d);
+  DataRead begin_disk_read(const Index &i);
   void read_from_disk(DataRead &r);
   void loaded(DataRead &r, bool ok);
   Data *finish_read(DataRead &r);
@@ -163,12 +180,19 @@ class Gen {
   Data *end_read(DataRead &r, bool ok);
   WriteBuffer *get_buffer(int nkeys, uint64_t data_len);
 
+  IndexShard &sector_shard(int s) { return shard_[s % INDEX_LOCKS]; }
+  IndexShard &key_shard(uint64_t key) { return sector_shard(bucket_to_sector(key_to_bucket(key))); }
+
+  // The caller has the lock.  Those which change the index or lookaside also need the mutex of the shard, other than
+  // the ones which take it: clean_unlocked_sector(), clean_index_part(), check_index_space() and commit_*().
   int find_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   int insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   void delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   void set_element(Index *i, uint64_t key, bool phase, uint32_t size, uint32_t offset);
-  void find_indexes(uint64_t key, std::vector<Index> &indexes);
+  template <typename F>
+  void find_indexes(uint64_t key, F &&found);
   void delete_collision(uint64_t key);
+  void init_sector(int s);
   int delete_bucket_element(int e, int b);
   int delete_overflow_element(int e, int p, int b);
   void reserve_log_space(int nkeys);
@@ -176,9 +200,10 @@ class Gen {
   int key_to_bucket(uint64_t key) { return ((uint32_t)key) % buckets_; }
   int sector_has_space(int s);
   int check_index_space(uint64_t *key, int nkeys);
-  void insert_lookaside(uint64_t key, Index *i);
+  void insert_lookaside(uint64_t key, Index *i, const Data *d);
   int delete_lookaside(uint64_t key, Index *i);
   void clean_sector(int s);
+  void clean_unlocked_sector(int s);
   void clean_index_part(int p);
   void commit_log_entry(LogEntry *d);
   void commit_data(Data *d, int recovery = 0);
