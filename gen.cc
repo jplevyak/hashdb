@@ -1120,7 +1120,8 @@ void Gen::set_element(int e, uint64_t key, bool phase, uint32_t size, uint32_t o
 
 void Gen::clean_sector(int s) {
   for (int b = sector_to_bucket(s); b < sector_to_bucket(s) + BUCKETS_PER_SECTOR; b++) {
-    foreach_contiguous_element(this, e, b, tmp) if (verify_offset(this, index(e))) delete_bucket_element(e, b);
+    // Deleting one may move another there from the overflow list, which must also be checked.
+    foreach_contiguous_element(this, e, b, tmp) while (verify_offset(this, index(e))) delete_bucket_element(e, b);
   Lagain:
     int l = -1;
     foreach_overflow_element(this, e, b, p) {
@@ -1288,8 +1289,9 @@ int Gen::insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset
     }
     if (!freelist_present(s)) {
       if (retry) {
-        // only possible in recovery: write() checks for space first
-        hdb()->err("freelist empty, slice %d generation %d sector %d", slice_->islice_, igen_, s);
+        // Not possible after opening, as write() checks for space first.  In recovery it is for one which is removed
+        // later in the log, as those which remain did fit: see recover_full_sector in test_regress.cc.
+        if (opened_) hdb()->err("freelist empty, slice %d generation %d sector %d", slice_->islice_, igen_, s);
         return -1;
       } else {
         clean_sector(s);

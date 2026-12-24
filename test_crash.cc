@@ -31,6 +31,7 @@ struct DiskWrite {
   int fd;
   off_t offset;
   std::vector<uint8_t> old;
+  bool same_header;  // it is the header, and has the same position as the old one
 };
 static std::mutex disk_mutex;
 static std::vector<DiskWrite> unsynced;
@@ -73,8 +74,9 @@ static void check_write_order(off_t offset) {
     const char *error = nullptr;
     if (offset == header_offset && w.offset >= index_begin && w.offset < index_end)
       error = "header written before the index was synced";
-    // The header which may still be on disk needs this log.  The other one can be written at any time.
-    if (w.offset == header_offset && offset == log_begin[((Header *)w.old.data())->index_serial_ & 1])
+    // The header which may still be on disk needs this log.  The other one can be written at any time, as can this one if
+    // the header is the same: the first one to be written after opening.
+    if (w.offset == header_offset && !w.same_header && offset == log_begin[((Header *)w.old.data())->index_serial_ & 1])
       error = "log reused before the header was synced";
     if (error) {
       fprintf(stderr, "CHECK: %s\n", error);
@@ -110,7 +112,10 @@ extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
     check_write_order(offset);
     void *old = new_aligned(count);
     if (syscall(SYS_pread64, fd, old, count, offset) != (ssize_t)count) _exit(2);
-    unsynced.push_back({fd, offset, std::vector<uint8_t>((uint8_t *)old, (uint8_t *)old + count)});
+    Header *a = (Header *)old, *b = (Header *)buf;
+    bool same = offset == header_offset && a->write_serial_ == b->write_serial_ &&
+                a->write_position_ == b->write_position_ && a->index_serial_ == b->index_serial_;
+    unsynced.push_back({fd, offset, std::vector<uint8_t>((uint8_t *)old, (uint8_t *)old + count), same});
     delete_aligned(old);
   }
   ssize_t r = syscall(SYS_pwrite64, fd, buf, count, offset);
@@ -381,7 +386,8 @@ static void verify(const Config &c, bool clean) {
     for (int k = 0; k < n; k++) keys.push_back(key_of(k));
     std::atomic<int> done{0};
     CHECK(!db->read(keys,
-                    [&](size_t k, int, Hits hits) {
+                    [&](size_t k, int r, Hits hits) {
+                      CHECK(r == (hits.size() ? 0 : 1), "key %zu result %d", k, r);
                       all[k] = std::move(hits);
                       done++;
                     }),
@@ -392,7 +398,7 @@ static void verify(const Config &c, bool clean) {
     uint8_t &s = shared->state[k];
     if (s == UNUSED) continue;
     Hits hits = std::move(all[k]);
-    if (!clean) db->read(key_of(k), hits);
+    if (!clean) CHECK(db->read(key_of(k), hits) != -1, "unable to read key %d", k);
     CHECK(hits.size() <= 1, "key %d has %zu values", k, hits.size());
     if (hits.size()) {
       CHECK(value_ok(k, hits[0]), "key %d has the wrong value", k);
@@ -453,6 +459,7 @@ static int run_database(const Config &c, uint64_t seed, double seconds, uint64_t
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);  // else errors are lost by _exit()
   double seconds = argc > 1 ? atof(argv[1]) : 10;
   uint64_t seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : std::random_device{}() & ~7u;
   const int databases = 8;

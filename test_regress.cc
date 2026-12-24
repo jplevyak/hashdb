@@ -626,6 +626,129 @@ static void crash_after(F f) {
   CHECK(waitpid(pid, &status, 0) == pid && !status);
 }
 
+// An entry which was moved from the overflow list, to replace one which was removed, was not itself checked.  So
+// recovery could find a sector to be full, and lose a value which was durable.
+static void clean_overflow() {
+  auto db = open_db();
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  std::unique_lock<std::mutex> lock(g->mutex_);
+  SectorWriter w(g, 0);
+  const uint32_t unwritten = g->data_size_ / ATOMIC_WRITE_SIZE - 100;
+  for (uint64_t i = 0; i < 20; i++) CHECK(!g->insert_key((i + 1) << 48, 0, 1, unwritten + i));
+  g->clean_sector(0);
+  for (int e = 0; e < ELEMENTS_PER_BUCKET; e++) CHECK(!g->index(e)->size_);
+  CHECK(!g->overflow_present(0));
+  _exit(0);  // its state is not valid
+}
+
+// Recover one sector of the index, which is often full, from many crashes: with the header from one time, the index from a
+// later one, and the log and then the data up to a third.  Everything which was in the index must be there again.
+static void recover_full_sector() {
+  auto db = open_db(1 << 20);  // only a few sectors, as each pass cleans all of them
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  std::unique_lock<std::mutex> lock(g->mutex_);
+  struct Op {
+    uint64_t key;
+    uint32_t offset, phase;
+    bool remove;
+    uint64_t end;  // committed position after it
+  };
+  const uint64_t D = g->data_size_ / ATOMIC_WRITE_SIZE;
+  std::mt19937_64 rng(1);
+  auto commit = [&](uint64_t end) { g->set_committed(end % D * ATOMIC_WRITE_SIZE, 0, end / D & 1); };
+  auto start = [&](uint64_t end) {
+    g->header_->write_position_ = end % D * ATOMIC_WRITE_SIZE;
+    g->header_->phase_ = end / D & 1;
+    g->init_committed();
+  };
+  auto apply = [&](const Op &o) {
+    SectorWriter w(g, 0);
+    if (o.remove)
+      g->delete_key(o.key, o.phase, 1, o.offset);
+    else if (g->find_key(o.key, o.phase, 1, o.offset) < 0)
+      g->insert_key(o.key, o.phase, 1, o.offset);  // which may fail in recovery for one which is removed later
+  };
+  auto entries = [&](int first, int n) { return std::vector<Index>(g->index(first), g->index(first) + n); };
+  uint64_t checked = 0, full = 0, tags = 0;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  int run = 0;
+  for (; run < 100 || std::chrono::steady_clock::now() < deadline; run++) {
+    const uint64_t step = D / (50 + rng() % 60);  // to the next for this sector
+    uint64_t end = 2 * D;
+    start(end);
+    for (int s = 0; s < g->sectors(); s++) g->init_sector(s);
+    std::vector<Op> live, ops, buffered;
+    // Run for a while to fill it, and then to the time of the header, index, end of the log and the crash.
+    const int header = 100 + rng() % 200, crash = header + 1 + rng() % 40;
+    const int index = header + rng() % (crash - header), log = header + rng() % (crash - header);
+    uint64_t header_end = 0, log_end = 0;
+    size_t log_ops = 0;
+    std::vector<Index> saved;
+    for (int n = 0; n < crash; n++) {
+      uint64_t offset = end + rng() % step;
+      end = offset + 1;
+      commit(end);
+      std::erase_if(live, [&](const Op &o) { return o.end + D <= end; });  // the end of it is one more than its start
+      if (n % 7 == 0 && buffered.size()) {  // removed before it was in the index
+        ops.push_back(buffered.back());
+        ops.back().remove = true;
+        buffered.pop_back();
+      } else if (rng() % 8 == 0 && live.size()) {
+        size_t i = rng() % live.size();
+        ops.push_back(live[i]);
+        ops.back().remove = true;
+        apply(ops.back());
+        live.erase(live.begin() + i);
+      } else {
+        Op o{(++tags & 0xffff) << 48 | rng() % BUCKETS_PER_SECTOR, (uint32_t)(offset % D), (uint32_t)(offset / D & 1),
+             false, end};
+        g->pending_inserts_.clear();
+        for (auto &b : buffered) g->pending_inserts_[g->key_to_bucket(b.key)]++;
+        if (g->check_index_space(&o.key, 1)) {
+          full++;
+        } else {
+          ops.push_back(o);
+          if (rng() % 8)
+            apply(o), live.push_back(o);
+          else
+            buffered.push_back(o);
+        }
+      }
+      if (n == header) {
+        header_end = end;
+        ops.clear();
+        // those which are not committed yet are after the header
+        for (auto &b : buffered) ops.push_back(b);
+      }
+      if (n == index) {
+        g->clean_unlocked_sector(0);
+        saved = entries(0, ELEMENTS_PER_SECTOR);
+      }
+      if (n == log) log_end = end, log_ops = ops.size();
+    }
+    g->pending_inserts_.clear();
+    start(header_end);
+    {
+      SectorWriter w(g, 0);
+      for (int e = 0; e < ELEMENTS_PER_SECTOR; e++) g->set_index(e, saved[e]);
+    }
+    if (log_ops) commit(log_end);
+    for (size_t i = 0; i < ops.size(); i++) {
+      if (i >= log_ops && !ops[i].remove) commit(std::max(log_end, ops[i].end));
+      apply(ops[i]);
+    }
+    commit(end);
+    for (auto &o : live) {
+      if (g->find_key(o.key, o.phase, 1, o.offset) < 0) fprintf(stderr, "run %d: lost offset %u\n", run, o.offset);
+      CHECK(g->find_key(o.key, o.phase, 1, o.offset) >= 0);
+      checked++;
+    }
+  }
+  CHECK(checked > 1000 && full > 100);
+  printf("%d recoveries, %llu checked, %llu times full\n", run, (unsigned long long)checked, (unsigned long long)full);
+  _exit(0);  // its state is not valid
+}
+
 // Neither waited for the remove to be written.
 static void durable_remove() {
   for (Mode mode : {Mode::Flush, Mode::Sync}) {
@@ -1994,6 +2117,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(reads_without_lock), T(never_missed), T(read_while_wrapping),
     T(read_while_cleaning), T(reinitialize_during_read), T(unverified_after_crash),
     T(changed_during_lookup), T(pass_during_lookup), T(unlocked_lookups), T(read_while_committing),
+    T(clean_overflow), T(recover_full_sector),
     T(changing_lookaside), T(changing_buffer),
     T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
     T(chain_while_copying),
