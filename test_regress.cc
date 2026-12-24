@@ -960,6 +960,20 @@ static void overwritten_torn() {
   overwritten_during(during, ReadBy::Torn);
 }
 
+// slice() creates a file which does not exist.
+static void new_file() {
+  mkdir("s0", 0700);
+  for (const char *path : {"new.db", "s0/new.db"}) {
+    for (int i = 0; i < 2; i++) {
+      auto db = HashDB::create();
+      CHECK(!db->slice(path, 10000000) && !db->open());
+      CHECK(i ? has(db.get(), 1, "one") : !put(db.get(), 1, "one", Mode::Flush));
+      CHECK(!db->close());
+    }
+    CHECK(!unlink(path));
+  }
+}
+
 static void read_many() {
   for (int uring : {4, 1, 0}) {
     for (int i = 0; i < 3; i++) mkdir(("s" + std::to_string(i)).c_str(), 0700);
@@ -1083,7 +1097,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(sector_sizes),      T(partly_filled_block), T(odd_buffer_size),
     T(read_before_overwrite), T(hashes), T(blake3_vectors), T(read_only), T(too_large),
     T(read_many),         T(read_many_errors), T(overwritten_before_submit), T(overwritten_after_submit),
-    T(overwritten_torn),
+    T(overwritten_torn),    T(new_file),
 #undef T
 };
 

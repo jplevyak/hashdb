@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <cstring>
+#include <string>
 #ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/fs.h>
@@ -48,21 +49,30 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
   layout_size_ = alayout_size;
   size_ = 0;
   is_raw_ = is_file_ = is_dir_ = 0;
+  bool is_new = false;
 
-  if (stat(layout_pathname_, &stat_buf)) fail("unable to stat '%s'", layout_pathname_);
-  switch (stat_buf.st_mode & S_IFMT) {
-    case S_IFBLK:
-    case S_IFCHR:
-      is_raw_ = 1;
-      break;
-    case S_IFDIR:
-      is_dir_ = 1;
-      break;
-    case S_IFREG:
+  if (stat(layout_pathname_, &stat_buf)) {
+    if (errno == ENOENT) {  // a new file
       is_file_ = 1;
-      break;
-    default:
-      fail("unknown stat result '%s'", pathname_);
+      is_new = true;
+    } else {
+      fail("unable to stat '%s'", layout_pathname_);
+    }
+  } else {
+    switch (stat_buf.st_mode & S_IFMT) {
+      case S_IFBLK:
+      case S_IFCHR:
+        is_raw_ = 1;
+        break;
+      case S_IFDIR:
+        is_dir_ = 1;
+        break;
+      case S_IFREG:
+        is_file_ = 1;
+        break;
+      default:
+        fail("unknown stat result '%s'", layout_pathname_);
+    }
   }
   if (is_file_)
     pathname_ = layout_pathname_;
@@ -85,9 +95,12 @@ Slice::Slice(HDB *ahdb, int aislice, const char *alayout_pathname, uint64_t alay
 #endif
   if ((fd_ = ::open(pathname_, O_CREAT | O_RDWR | O_DIRECT, S_IRUSR | S_IWUSR)) < 0)
     fail("unable to open '%s'", pathname_);
-  if (is_dir_) {  // make the entry for a new file durable
-    int dir_fd = ::open(layout_pathname_, O_RDONLY | O_DIRECTORY);
-    if (dir_fd < 0 || ::fsync(dir_fd)) hdb_->warn("unable to sync directory '%s'", layout_pathname_);
+  if (is_dir_ || is_new) {  // make the entry for a new file durable
+    std::string dir = pathname_;
+    size_t slash = dir.rfind('/');
+    dir = slash == std::string::npos ? "." : dir.substr(0, slash + 1);
+    int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir_fd < 0 || ::fsync(dir_fd)) hdb_->warn("unable to sync directory '%s'", dir.c_str());
     if (dir_fd >= 0) ::close(dir_fd);
   }
   if (::fstat(fd_, &stat_buf)) fail("unable to stat '%s'", pathname_);

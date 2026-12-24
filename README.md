@@ -16,7 +16,7 @@ A persistent key-value store for C++, for 64-bit keys and values of up to about 
 - **When it is full, new values overwrite the oldest ones.** This is not an error. The size must be large enough for everything you want to keep, or your application must be able to lose old values, like a cache.
 - **Writing a key again adds a value, it does not replace the old one.** `read()` returns all the values for a key, in no particular order. To replace a value, `remove()` the old one.
 - **Keys are not hashed.** The low 32 bits select the place in the index and the high 16 bits are compared before reading from disk, so keys should be well distributed, such as the output of a hash function.
-- **`slice()` exits the process** if a path does not exist or can not be opened.
+- **`slice()` exits the process** if a path can not be opened.
 
 ## Building
 
@@ -69,12 +69,12 @@ int main() {
 
 ### Slices
 
-Call `slice()` once for each part of the database before `open()`, in the same order each time. The path must exist, and is one of:
+Call `slice()` once for each part of the database before `open()`, in the same order each time. The path is one of:
 
 | Path | Data is stored in |
 |---|---|
 | A directory | `hashdb.data` in that directory, which is created if needed |
-| A file | That file |
+| A file | That file, which is created if needed. This needs a size, and the directory must exist. |
 | A raw device | The device. **This overwrites what is on it.** |
 
 The size is in bytes. An existing database keeps the size it was created with, and files are never truncated. Without a size, a file or device is used at its current size. `open()` returns an error for a slice larger than 2TB, the most the index can address, so give a size for a larger device.
@@ -90,6 +90,17 @@ The last argument of `write()` and `remove()` selects when they return:
 | `Flush` | Once on disk, written immediately | Kept |
 
 If writing to disk fails, `Async` writes which have already returned may be lost. All later writes and `close()` then return an error until the database is reopened.
+
+### Command line
+
+`make hashdb-cli` builds a tool for trying out and inspecting databases. For example:
+
+```bash
+./hashdb-cli init 100 my.db  # 100MB, and writes hashdb.config which the other commands use
+./hashdb-cli write greeting hello
+./hashdb-cli read greeting
+./hashdb-cli help            # the other commands
+```
 
 ### More operations
 

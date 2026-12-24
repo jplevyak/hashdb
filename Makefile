@@ -100,9 +100,6 @@ endif
 
 BUILD_VERSION = $(shell git show-ref 2> /dev/null | head -1 | cut -d ' ' -f 1)
 VERSIONCFLAGS += -DMAJOR_VERSION=$(MAJOR) -DMINOR_VERSION=$(MINOR) -DBUILD_VERSION=\"$(BUILD_VERSION)\"
-
-
-
 COMMON_FLAGS += -Wall -Wno-strict-aliasing -MMD -MP
 # debug flags
 ifdef DEBUG
@@ -154,7 +151,7 @@ LIB_OBJS = $(LIB_SRCS:%.cc=%.o) $(LIB_CSRCS:%.c=%.o) $(LIB_SSRCS:%.S=%.o)
 TEST_LIB_SRCS = test.cc test_regress.cc test_crash.cc
 TEST_LIB_OBJS = $(TEST_LIB_SRCS:%.cc=%.o)
 
-EXECUTABLE_FILES =
+EXECUTABLE_FILES = hashdb-cli
 LIBRARY = lib$(MODULE).a
 INSTALL_LIBRARIES = lib$(MODULE).a
 INCLUDES =
@@ -172,7 +169,7 @@ REGRESS_EXEC = test_regress
 CRASH_EXEC = test_crash
 endif
 
-ALL_SRCS = $(LIB_SRCS) $(LIB_SRCS) $(TEST_LIB_SRCS)
+ALL_SRCS = $(LIB_SRCS) $(TEST_LIB_SRCS) hashdb-cli.cc
 DEPEND_SRCS = $(ALL_SRCS)
 DEPS = $(ALL_SRCS:%.cc=%.d) $(LIB_CSRCS:%.c=%.d) $(LIB_SSRCS:%.S=%.d)
 
@@ -185,7 +182,7 @@ version.o: version.cc
 	$(CXX) $(CXXFLAGS) $(VERSIONCFLAGS) -c version.cc
 
 # rebuild if the flags may have changed
-$(LIB_OBJS) $(TEST_LIB_OBJS): Makefile
+$(LIB_OBJS) $(TEST_LIB_OBJS) hashdb-cli.o: Makefile
 
 %.o: %.c
 	$(CC) $(CFLAGS) $(BLAKE3_FLAGS) -c $< -o $@
@@ -204,6 +201,9 @@ $(REGRESS_EXEC): test_regress.o $(LIB_OBJS)
 
 $(CRASH_EXEC): test_crash.o $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) test_crash.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
+
+hashdb-cli: hashdb-cli.o $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) hashdb-cli.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
 
 LICENSE.i: LICENSE
 	rm -f LICENSE.i
