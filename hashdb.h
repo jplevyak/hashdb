@@ -40,6 +40,7 @@ class HashDB {
   // The "size" is the size that will be used or allocated, and -1
   //   for file/dir or raw means use the existing or max size respectively.
   // An existing database keeps the size it was created with, and files are extended but never truncated.
+  // At most 2TB, and 268 million index entries (size / init_data_per_index_), otherwise open() returns an error.
   // If "init" is true, the slice will be initialized.
   int slice(const char *pathname, uint64_t size = HASHDB_SLICE_SIZE_MAX, bool init = false);
 
@@ -61,7 +62,7 @@ class HashDB {
   // When a callback is provided, "data" and "keys" must be valid
   //   till the callback is called.  Without a callback they are copied before returning.
   // Returns 0 on success, -1 on an error: the value is too large (> write_buffer_size_ with
-  //   overhead), the index has no space for a key, or a write to disk has failed.
+  //   overhead), the index has no space for a key, a write to disk has failed, or read only.
   // Async writes return before the data is on disk.  If writing it then fails, those
   //   values are lost and all later writes, removes and close() return an error.  Reopen to recover.
   int write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback = nullptr,
@@ -76,6 +77,7 @@ class HashDB {
   int write(uint64_t key, const void *data, int len, SyncMode mode);
 
   // Remove mapping for all keys of old_data, a result of HashDB::read
+  // Returns 0 on success, -1 on an error, including if read only.
   int remove(void *old_data, WriteCallback callback = nullptr, SyncMode mode = SyncMode::Async);
   int remove(void *old_data, SyncMode mode);
 
@@ -89,7 +91,6 @@ class HashDB {
   int close();
   int free_chunk(void *);  // Free a chunk returned by read().
 
-  // Config variables           defaults
   // Config variables           defaults
   int init_data_per_index_ = 16384;
   bool reinit_on_open_error_ = false;
@@ -110,22 +111,17 @@ class HashDB {
 };
 
 /*
-  individual writes must be < 35,184,372,088,832 or 32TB
-*/
-
-/*
   Usage Example
 
-  HashDB *db = new_HashDB();
-  db->slice(".", 1000000000);  // "hashdb.data" in directory "." of 100MB
-  db->slice("tmp/mem.db");     // "mem.db" in "tmp" of current size of mem.db
-  db->open();
+  auto db = HashDB::create();
+  db->slice(".", 100000000);  // 100MB in "hashdb.data" in directory "."
+  db->slice("tmp/mem.db");    // the existing file "mem.db" in "tmp", at its current size
+  if (db->open()) return 1;
+  uint64_t key = 0x1234123412341234ul;
   char buf[128] = "test data";
-  db->write(0x1234123412341234ul, buf, 128);
-  std::vector<void*> hits;
-  db->read(0x1234123412341234ul, hits);
-  for (size_t i = 0; i < hits.size(); i++)
-    free_chunk(hits[i]);
-  db->close();
-  delete db;
+  db->write(key, buf, sizeof(buf));
+  std::vector<HashDB::Extent> hits;
+  db->read(key, hits);
+  for (auto &hit : hits) db->free_chunk(hit.data);
+  return db->close();
 */

@@ -820,6 +820,56 @@ static void header_read_error() {
   CHECK(has(open_db().get(), 1, "precious"));
 }
 
+// Writes were accepted and then lost.
+static void read_only() {
+  {
+    auto db = open_db();
+    CHECK(!put(db.get(), 1, "one", Mode::Sync) && !db->close());
+  }
+  auto db = open_db(0, HashDB::HDB_READ_ONLY);
+  for (auto mode : {Mode::Async, Mode::Flush, Mode::Sync}) CHECK(put(db.get(), 2, "two", mode) == -1);
+  std::atomic<int> done{0}, failed{0};
+  auto callback = [&](int r) {
+    failed += r == -1;
+    done++;
+  };
+  CHECK(!db->write(2, "two", 4, callback));
+  wait_for(done, 1);
+  CHECK(failed == 1 && get(db.get(), 2) == 1);
+  Hits hits;
+  CHECK(!db->read(1, hits) && hits.size() == 1);
+  CHECK(db->remove(hits[0].data) == -1);
+  CHECK(!db->remove(hits[0].data, callback));
+  wait_for(done, 2);
+  CHECK(failed == 2);
+  db->free_chunk(hits[0].data);
+  CHECK(has(db.get(), 1, "one") && !db->close());
+  db = open_db();
+  CHECK(has(db.get(), 1, "one") && get(db.get(), 2) == 1);
+}
+
+// Data after the first 2TB was lost, and an index of 2GB or more crashed.  The files are sparse.
+static void too_large() {
+  auto open_size = [](uint64_t size, int data_per_index, bool init) {
+    unlink("hashdb.data");
+    auto db = HashDB::create();
+    db->init_data_per_index_ = data_per_index;
+    int r = db->slice(".", size, init);
+    CHECK(!init || r);
+    if (!r) r = db->open();
+    if (!r) CHECK(!put(db.get(), 1, "one", Mode::Sync) && has(db.get(), 1, "one"));
+    CHECK(!db->close());
+    return r;
+  };
+  const uint64_t GB = 1ull << 30;
+  for (bool init : {false, true}) {
+    CHECK(open_size(2049 * GB, 1 << 20, init));
+    CHECK(open_size(160 * GB, 512, init));
+    CHECK(open_size(2048 * GB, 1, init));
+  }
+  CHECK(!open_size(2048 * GB, 1 << 20, false));
+}
+
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
     T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
@@ -828,7 +878,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),
     T(overwritten_during_read), T(smaller_size), T(reinitialize), T(reinitialize_concurrently),
     T(sector_sizes),      T(partly_filled_block), T(odd_buffer_size),
-    T(read_before_overwrite), T(hashes), T(blake3_vectors),
+    T(read_before_overwrite), T(hashes), T(blake3_vectors), T(read_only), T(too_large),
 #undef T
 };
 

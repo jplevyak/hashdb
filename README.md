@@ -77,7 +77,7 @@ Call `slice()` once for each part of the database before `open()`, in the same o
 | A file | That file |
 | A raw device | The device. **This overwrites what is on it.** |
 
-The size is in bytes. An existing database keeps the size it was created with, and files are never truncated. Without a size, a file or device is used at its current size. Do not make a slice larger than 2TB, which is the most the index can address. This is not checked.
+The size is in bytes. An existing database keeps the size it was created with, and files are never truncated. Without a size, a file or device is used at its current size. `open()` returns an error for a slice larger than 2TB, the most the index can address, so give a size for a larger device.
 
 ### Durability
 
@@ -106,13 +106,13 @@ If writing to disk fails, `Async` writes which have already returned may be lost
 Pass these to `open()`, combined with `|`:
 
 - `HDB_CHECK_HASH`: check the hash of every value read from disk. Without it, hashes are only checked after a crash.
-- `HDB_READ_ONLY`: do not write to the disk. `write()` does not return an error in this mode, but the value is lost on `close()`.
+- `HDB_READ_ONLY`: do not write to the disk. `write()`, `remove()` and `reinitialize()` return an error.
 
 Set these on the `HashDB` before calling `open()`:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `init_data_per_index_` | 16384 | Bytes of storage for each index entry, used when a database is created. **Lower it if your values average less than 16KB**, or writes will fail once the index is full. Each value uses at least 512 bytes. |
+| `init_data_per_index_` | 16384 | Bytes of storage for each index entry, used when a database is created. **Lower it if your values average less than 16KB**, or writes will fail once the index is full. Each value uses at least 512 bytes. The index is kept in memory, at 8 bytes for each entry, and is limited to 2GB: a slice of about 128GB at 512, or 1TB at 4096. |
 | `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
 | `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |
 | `concurrency_` | 100 | Threads per slice for callbacks |

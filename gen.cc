@@ -153,6 +153,11 @@ int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
   uint64_t s = size_;
   s -= SAFE_BLOCK_SIZE;  // header
   uint64_t i = s / data_per_index;
+  if (i > MAX_INDEX_SIZE / sizeof(Index)) {
+    hdb()->err("index too large for gen %d '%s', use a smaller size or a larger init_data_per_index_", igen_,
+               slice_->pathname_);
+    return -1;
+  }
   int sectors = i / ELEMENTS_PER_SECTOR;
   buckets_ = sectors * BUCKETS_PER_SECTOR;
   buckets_ = next_higher_prime(buckets_);
@@ -178,6 +183,11 @@ int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
     return -1;
   }
   data_size_ = ROUND_DOWN_SAFE_BLOCK_SIZE(size_ - overhead);
+  // One which was created before this was checked can still be read.
+  if (data_size_ > MAX_DATA_SIZE && !hdb()->read_only_) {
+    hdb()->err("size too large for gen %d '%s', the most is 2TB", igen_, slice_->pathname_);
+    return -1;
+  }
   // printf("index_size = %llu data_size = %llu data_offset = %llu\n", index_size_, data_size_, data_offset_);
   return 0;
 }
@@ -1390,7 +1400,7 @@ int Gen::delete_lookaside(uint64_t key, Index *i) {
 }
 
 int Gen::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer) {
-  if (io_error_) return -1;
+  if (io_error_ || hdb()->read_only_) return -1;
   uint64_t len = value_len;
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(len + hsize);
@@ -1439,7 +1449,7 @@ void Gen::chain_keys_for_write(Data *d) {
 }
 
 int Gen::write_remove(uint64_t *key, int nkeys, Index *i) {
-  if (io_error_) return -1;
+  if (io_error_ || hdb()->read_only_) return -1;
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(hsize + sizeof(Index));
   uint64_t l = size_to_length(size);

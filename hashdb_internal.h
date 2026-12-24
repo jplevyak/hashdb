@@ -39,6 +39,8 @@
 #define SYNC_PERIOD 5                  // seconds
 #define INDEX_BYTES_PER_PART (ATOMIC_WRITE_SIZE * 1024)
 #define LOG_BUFFERS 2
+#define MAX_DATA_SIZE (ATOMIC_WRITE_SIZE * (1ull << 32))  // Index::offset_ is 32 bits
+#define MAX_INDEX_SIZE ((1ull << 31) - (1ull << 20))      // positions in the index are ints, with room for rounding up
 #define INDEX_SYNCS_PER_PASS 4             // times the index is written for each pass over the data
 #define RECOVERY_SERIAL_SKIP (1ull << 32)  // more than the records which could have been in flight
 
