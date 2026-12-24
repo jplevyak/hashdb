@@ -8,7 +8,7 @@
 #include <cassert>
 #include <limits>
 #include <chrono>
-#include "blake3.h"
+#include "blake3/blake3.h"
 #include <print>
 
 #include "hashdb.h"

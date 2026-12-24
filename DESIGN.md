@@ -129,7 +129,7 @@ Recovery cost is proportional to the amount of data written since the last succe
 *   **Sync Thread**: A background thread ([sync_main](hashdb.cc#139-152)) wakes up periodically to flush buffers and commit index changes to disk.
 
 ## BLAKE3
-`blake3*` are unmodified files from the `c` directory of [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.3 (CC0 or Apache 2.0). On x86-64 the SSE2, SSE4.1, AVX2 and AVX-512 versions are all included and one is selected when running, on 64-bit ARM NEON is used, and elsewhere the portable version. All give the same hashes.
+`blake3/` has unmodified files from the `c` directory of [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.3 (CC0 or Apache 2.0). On x86-64 the SSE2, SSE4.1, AVX2 and AVX-512 versions are all included and one is selected when running, on 64-bit ARM NEON is used, and elsewhere the portable version. All give the same hashes.
 
 ## Storage Format Constants
 *   `ATOMIC_WRITE_SIZE`: 512 bytes (aligned for atomic sector writes, unit of allocation).

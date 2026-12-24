@@ -143,4 +143,4 @@ See [DESIGN.md](DESIGN.md) for the disk format, recovery and locking.
 
 ## License
 
-Apache 2.0, see [LICENSE](LICENSE). The `blake3*` files are from [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), under CC0 or Apache 2.0.
+Apache 2.0, see [LICENSE](LICENSE). The files in `blake3/` are from [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), under CC0 or Apache 2.0.

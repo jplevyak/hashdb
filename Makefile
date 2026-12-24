@@ -132,7 +132,7 @@ LIBS += -lm
 AUX_FILES = $(MODULE)/Makefile $(MODULE)/LICENSE $(MODULE)/README
 
 LIB_SRCS = hashdb.cc prime.cc slice.cc gen.cc batch_reader.cc
-LIB_CSRCS = blake3.c blake3_portable.c blake3_dispatch.c
+LIB_CSRCS = blake3/blake3.c blake3/blake3_portable.c blake3/blake3_dispatch.c
 
 # BLAKE3 selects the version for the CPU when it runs, from those for the architecture.
 BLAKE3_X86 = $(filter x86_64 amd64,$(ARCH))
@@ -140,12 +140,13 @@ ifeq ($(OS_TYPE),CYGWIN)
 BLAKE3_X86 =
 endif
 ifneq ($(BLAKE3_X86),)
-LIB_SSRCS = blake3_sse2_x86-64_unix.S blake3_sse41_x86-64_unix.S blake3_avx2_x86-64_unix.S blake3_avx512_x86-64_unix.S
+LIB_SSRCS = blake3/blake3_sse2_x86-64_unix.S blake3/blake3_sse41_x86-64_unix.S \
+  blake3/blake3_avx2_x86-64_unix.S blake3/blake3_avx512_x86-64_unix.S
 else
 BLAKE3_FLAGS = -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
 endif
 ifneq ($(filter aarch64 arm64,$(ARCH)),)
-LIB_CSRCS += blake3_neon.c
+LIB_CSRCS += blake3/blake3_neon.c
 endif
 
 LIB_OBJS = $(LIB_SRCS:%.cc=%.o) $(LIB_CSRCS:%.c=%.o) $(LIB_SSRCS:%.S=%.o)
@@ -218,7 +219,7 @@ test: $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
 	./$(CRASH_EXEC)
 
 clean:
-	\rm -f *.o *.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
+	\rm -f *.o *.d blake3/*.o blake3/*.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
 
 realclean: clean
 	\rm -f *.a *.orig *.rej svn-commit.tmp
