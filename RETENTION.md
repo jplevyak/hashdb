@@ -1,0 +1,191 @@
+# Keeping data: database and cache modes
+
+Status: a proposal, none of this is done.
+
+## Summary
+
+There are two uses for this code:
+
+1. **A database.** Nothing may be lost, so everything still in use is copied from in front of the write position before it is overwritten.
+2. **A cache.** Nothing is copied from in front of the write position. Instead, a value which is read while in the older half of the data is written again, so that it lasts for another round.
+
+Today there is neither. The write position overwrites whatever is oldest, whether or not it is still in use or was recently read. As long as everything written fits nothing is lost, but there is no warning when it no longer does.
+
+Both need the same thing, which is to move a record safely. The proposal is to build that first, then the cache, and then the database:
+
+| Step | What | Size |
+|---|---|---|
+| 1 | Sync the data before the index which refers to it. Fixes a bug which exists today. | Small |
+| 2 | `relocate()`, and `remove()` of a record which has moved | Medium |
+| 3 | `replace()`, to write a key without keeping the old value | Small, after step 2 |
+| 4 | Cache mode | Small, after step 2 |
+| 5 | Database mode | Large |
+
+## Choosing the mode
+
+The mode is a property of the data, not of the program which opens it. Opening a database as a cache would destroy data. So:
+
+- It is in the header on disk, in space which is now zero, and zero means what is done today.
+- It is set when a database is created. Opening with no mode uses the one in the header, and opening with a different one is an error.
+- Database mode has a new major version, so that older versions of this library refuse to open it instead of overwriting data. The other modes keep the current version.
+- Neither can be used with `chain_collisions_` at first. The chains refer to older values by position, and these would move.
+
+## Step 1: sync the data before the index
+
+`write_index_part()` writes a part of the index in place, without first syncing the data for the entries in it. After a power loss the index on disk can have an entry for data which never reached the disk.
+
+For an ordinary write this does no harm: the new value was not durable, and recovery drops the entry. But if the same change also removed the entry for an older value, then that is lost too, even if it was durable. A move does exactly this, and so does `replace()`.
+
+**This happens today with `chain_collisions_`**, where a new value replaces the entry for the last one. In a test which wrote a value with `Flush`, wrote others for the same key without, and then lost power losing everything which was not synced, the key had no value after 2 or 3 of 38 power losses. Without `chain_collisions_` this was 0 of 38. With a `datasync()` before each part of the index is written it was 0 of 38 for both.
+
+The fix should only sync when needed: if an entry was replaced since the last sync. Ordinary writes then cost the same as now.
+
+## Step 2: moving a record
+
+### Is it in use?
+
+An entry in the index has the exact position, size and phase of its record. So a record is in use for a key if `find_key()` finds that entry, and no remove for it is waiting in the lookaside. A record with several keys can be in use for only some of these, and the copy is only given those.
+
+### One record for the whole move
+
+Each key in a record already has a `chain_[i].next_`, the position of an older value. On committing the record, `commit_data()` deletes the entry for that and inserts the new one. That is a move, and since it is a single record with a hash, after a crash either both have happened or neither.
+
+- **A flag** in the unused bits of `Data` marks a record as moved, so that `next()` does not take the old position for an older value.
+- **In the log**, a move is a remove and an insert. Both must be in the same log record, so the space for both is reserved together.
+- **The index entry is changed in place.** Deleting and inserting could fail if the sector is full, and a move must not fail. For the same reason `check_index_space()` must not count it as another entry.
+
+### Reading during a move
+
+The value is copied into the write buffer without the lock, as for other writes, and is not visible until it is complete. If the old entry were hidden from the start then a read could find neither. So a lookup which finds an incomplete moved record uses the old position. That is still intact, as a buffer is not written until all of its records are complete.
+
+### Two moves, or a move and a remove, at once
+
+The check that the old entry is in use, and adding the new one, are done together with `Gen::mutex_`. Whichever is second finds that the old entry is gone, and does nothing.
+
+### Removing a record which has moved
+
+`remove(old_data)` finds the record by the position in the data which was read earlier. If it has moved since then, nothing is found, and the value would stay. This matters most for a database, where it would stay forever.
+
+If the old position is not in use, `remove()` should look for a copy: read what the key now has, and compare the keys and the value with `old_data`. A match can be removed, and the check repeated with the lock in case it has moved again. If the same value was written twice for a key it does not matter which is removed.
+
+- This needs no change to the format, and no memory for a table of what was moved.
+- It costs a read from disk, but only if the record is no longer where it was.
+- The caller must not have changed the data. This has to be documented, as it works today.
+
+### Corrupt data
+
+A copy gets a new hash. So the hash of the original must be checked first, whatever `check_hash_` is, or corrupt data would become valid.
+
+## Step 3: replacing a value
+
+Writing a key again does not replace its value: `read()` returns both. Today the old ones are eventually overwritten. With either mode they might not be, as a database copies them and a cache refreshes everything a read returns.
+
+So there should be a `replace(key, value)` which removes the others in the same record. It uses the same `next_` as a move, with one difference: entries in the index only have a 16 bit tag, and can be for another key. Before removing one its record has to be read to check the key. So replacing a value on disk costs a read, and one with several old values needs to refer to all of them.
+
+## Step 4: cache mode
+
+When a read finds a record on disk, `begin_disk_read()` already has both its position and the write position. So its age is a subtraction, and only those which are old enough do anything more. If it is in the older part of the data then it is moved, using the data which was just read.
+
+### How much is written
+
+Let H be the size of what is read often, C the capacity, and f the part of it which is refreshed, 1/2 as proposed. Something which is read all the time is written again each time that the write position moves by (1 - f) * C. So of everything which is written, the part which is refreshes is
+
+    H / ((1 - f) * C)
+
+| H, of the capacity | f = 1/2 | f = 1/4 |
+|---|---|---|
+| 10% | 20% | 13% |
+| 25% | 50% | 33% |
+| 40% | 80% | 53% |
+| 50% | 100% | 67% |
+
+At 100% there is no space for anything new: refreshes alone move the write position, which causes more refreshes. Something which only reads would then write to the disk without end.
+
+A smaller f writes less, but a value is only kept if it is read at least once every f * C. For 1/2 that is half of a round.
+
+### Limiting it
+
+Limit refreshes to a multiple of what is written otherwise, by default 1. This is a simple rule with useful results:
+
+- At most half of what is written is refreshes.
+- If nothing new is written then there are none, and none are needed, as nothing is being overwritten.
+
+### It must not slow down reads
+
+A refresh is optional, and can be done on the next read instead. So it is skipped if the limit has been reached, `Gen::mutex_` is not free, or there is no space in the write buffer. The threads for reading many keys must never wait. Large values should be left to another thread, as copying and hashing takes a while.
+
+Losing a refresh in a crash does no harm, so these need no sync other than that of step 1.
+
+### Options
+
+- The part to refresh, by default 1/2.
+- The limit, by default 1.
+
+It is not useful to refresh in read only mode, or from `next()`.
+
+## Step 5: database mode
+
+A thread for each `Gen` reads the data in front of the write position in order, and moves what is in use. The rest is free.
+
+### How much is written
+
+If a part u of the capacity is in use, and what is not is spread evenly, then for each byte written by the user 1 / (1 - u) are written in total:
+
+| In use | Written for each byte |
+|---|---|
+| 50% | 2 |
+| 70% | 3.3 |
+| 80% | 5 |
+| 90% | 10 |
+
+This is the cost of having a single write position, as values which never change are also copied in each round. Choosing the emptiest parts to clean would be cheaper, but needs a different layout, as positions, phases and recovery all depend on there being one sequence.
+
+### Order
+
+1. Read a range in front of the write position, and move what is in use.
+2. Sync, so that all of the copies are durable.
+3. Only now may that range be overwritten.
+
+`write_buffer()` already waits if it would overwrite data from after the position in the header on disk. This adds another limit: it may not pass the end of what has been evacuated. A range should be several write buffers, so that there is one sync for many records, and this can be shared with other writes.
+
+Records of removes need not be copied. The index on disk has everything before the position in the header, and nothing after that is overwritten.
+
+### Finding the records
+
+Each record has its length, so these can be followed from a known start. That start is kept in the header. After a crash it may be out of date, and then the next record is found by trying each 512 bytes for one with a valid position and hash. It does not matter if this finds something which is not a record, as only what is in the index is moved.
+
+A record which is in use but can not be read, or has a bad hash, must not be dropped silently. The error should be reported, and writes stop, as they do now for a failed write. Continuing could be an option.
+
+### Running out of space
+
+- **A limit** on what is in use, by default 80%. Past this `write()` returns an error. `remove()` is still allowed, as this is how to make space.
+- **A reserve** of a few ranges which only evacuation and `remove()` may use. Moving a range needs space before it frees any.
+- **Different errors.** `write()` returns -1 for everything now, but a full database must be distinguishable from a failed disk.
+- **Slices.** Writes go to each slice in turn. If one is full then the others should be tried.
+
+This needs the number of bytes in use. Writes add to it and removes subtract. It is saved in the header, and after a crash is counted from the index. A record with several keys must only be counted once, for which one bit for each 512 bytes is enough: 256MB for 1TB, freed after opening.
+
+A full index already makes `write()` fail. In this mode that no longer goes away by itself, so `init_data_per_index_` matters more.
+
+### Waiting
+
+When evacuation does not keep up, writes wait for it. To avoid long stops it should start early and keep a distance in front, and its share should follow how much is in use.
+
+## Testing
+
+- **`test_regress`:** each of the races above, with the steps held in place as `write_while_copying` does now. A full sector, records for which only some keys are in use, and removes of what has moved.
+- **`test_crash`:** for a database everything which was durable must be found, over many rounds and close to the limit, and nothing removed may return. For a cache nothing may return twice. This is the most important test for step 5.
+- **`test_model`:** the rule for reading an incomplete move, as it changes the lookup without a lock.
+- **`make bench`:** ordinary reads and writes must not become slower. For a cache, the hit rate and what is written for a skewed set of keys, compared to today. For a database, writes at 50%, 80% and 90% in use, compared to the table.
+
+## Risks
+
+- **Database mode makes a promise which the code does not make now.** Any mistake loses data which the user was told is safe. It should be called experimental until the crash test has run for a long time.
+- **`remove()` compares values**, which depends on the caller not changing them.
+- **Cache mode makes reads write.** The limit bounds it, but the time for some reads will be longer.
+
+## Questions
+
+1. Should `replace()` be the default for `write()` in the new modes? Several values for a key is a feature now, but few databases or caches want it.
+2. Is 80% the right limit for a database? It costs up to 5 bytes for each one written.
+3. Should it be possible to change a cache into a database? Nothing is lost by doing so if it is below the limit. The other direction should not be allowed.
