@@ -26,7 +26,7 @@ This needs GNU `make` and a compiler with the C++23 `<print>` header: g++ 14 or 
 make libhashdb.a CXX=g++-14
 ```
 
-`make` alone also builds and runs all the tests. **This deletes any `hashdb.data` in the current directory.**
+`make` alone also builds `hashdb-cli`, and builds and runs all the tests. **This deletes any `hashdb.data` in the current directory.**
 
 | Option | Effect |
 |---|---|

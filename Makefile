@@ -173,7 +173,7 @@ ALL_SRCS = $(LIB_SRCS) $(TEST_LIB_SRCS) hashdb-cli.cc
 DEPEND_SRCS = $(ALL_SRCS)
 DEPS = $(ALL_SRCS:%.cc=%.d) $(LIB_CSRCS:%.c=%.d) $(LIB_SSRCS:%.S=%.d)
 
-all: $(LIBRARY) test LICENSE.i COPYRIGHT.i
+all: $(LIBRARY) hashdb-cli test LICENSE.i COPYRIGHT.i
 
 version:
 	@echo $(MODULE) $(MAJOR).$(MINOR).$(BUILD_VERSION) '('$(OS_TYPE) $(OS_VERSION)')' $(CXXFLAGS)
