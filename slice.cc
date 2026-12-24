@@ -164,6 +164,17 @@ int Slice::might_exist(uint64_t key) {
 int Slice::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::SerializeFn serializer, HashDB::SyncMode mode) {
   Gen *g = gen_[0].get();
   Reservation r;
+  std::vector<uint8_t> value;
+  if (hdb_->chain_collisions_) {
+    // Get the value first.  If this throws then there is nothing which a later value for the key could refer to.
+    value.resize(value_len);
+    value.resize(std::min<uint64_t>(serializer(value), value_len));
+    value_len = value.size();
+    serializer = [&](std::span<uint8_t> s) {
+      std::copy(value.begin(), value.end(), s.begin());
+      return value.size();
+    };
+  }
   {
     std::lock_guard<std::mutex> lock(g->mutex_);
     if (g->reserve(key, nkeys, value_len, &r)) return -1;

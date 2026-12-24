@@ -1,0 +1,16 @@
+.aider*
+*.o
+*.d
+*.a
+*.i
+*.exe
+/hashdb-cli
+/bench_lookup
+/test_hashdb
+/test_regress
+/test_crash
+/test_model
+hashdb.data
+/bench_lookup.[0-9]*
+/test_regress.??????/
+/test_crash.??????/

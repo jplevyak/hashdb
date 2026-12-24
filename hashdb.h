@@ -51,6 +51,7 @@ class HashDB {
   // Reinitialize all slices (clear data), either before or after open().  May be used concurrently with other
   // operations: writes which have not returned may or may not be cleared.  Data read before must not be
   // passed to remove() or next() afterward.  Returns 0 on success, -1 on an error or if read only.
+  // After a crash either all slices are cleared or none, which may be completed by the next open().
   int reinitialize();
   static const int HDB_READ_ONLY = 0x01;
   static const int HDB_CHECK_HASH = 0x02;

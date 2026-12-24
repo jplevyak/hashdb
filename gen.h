@@ -183,7 +183,7 @@ class Gen {
   int log_phase() { return header_->index_serial_ & 1; }
 
   void alloc_header();
-  int init_header();
+  int init_header(bool keep_layout);
   int load_header();
   void write_header(Header *h);
   void free_header();
@@ -225,7 +225,9 @@ class Gen {
   int save();
   void free();
   void periodic_sync();
-  int _init();
+  int _init(bool keep_layout = false);
+  int read_disk_header(Header *h);
+  int set_clearing(uint32_t clearing);
   int reinit();
   void reset_buffers();
   void set_header_offset();

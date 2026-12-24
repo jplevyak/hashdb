@@ -34,7 +34,7 @@ make libhashdb.a CXX=g++-14
 | `OPTIMIZE=` | Build without `-O3` |
 | `NATIVE=1` | Use all the features of this CPU. The library may not run on others. |
 
-There is no `make install`. To use the library, copy `hashdb.h`, `threadpool.h` and `libhashdb.a`:
+`make install` puts the library, headers and `hashdb-cli` in `PREFIX`, by default `/usr/local`. The headers are in `include/hashdb`. Or copy `hashdb.h`, `threadpool.h` and `libhashdb.a`:
 
 ```bash
 g++-14 -std=c++23 example.cc libhashdb.a -lpthread -o example
@@ -116,7 +116,7 @@ If writing to disk fails, `Async` writes which have already returned may be lost
   ```
 - **Callbacks:** `read()`, `write()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` must stay valid until then.
 - **Building a value in place:** `write()` accepts a function which fills in the buffer, avoiding a copy.
-- **Clearing the database:** `reinitialize()`.
+- **Clearing the database:** `reinitialize()`. If this is interrupted by a crash then either everything is cleared, or nothing.
 - **Checking the database:** `verify()` reads every value, and prints a line for each. It is slow.
 
 `hashdb.h` describes these in detail.

@@ -89,7 +89,7 @@ Before and after, the median of three runs. Writes are to a RAM disk other than 
 | Values in a write buffer | 5,322 → 6,578 | 26,957 → 53,584 | 51,291 → 110,468 |
 | Missing keys | 33,758 → 32,210 | | 559,417 → 550,238 |
 
-On an Apple M3, 25 of the tests in `test_regress` pass, including all of those for reading and writing in parallel. `changing_lookaside` and `changing_buffer` are for the memory ordering. With each new ordering weakened in turn, these found the store and load of the nodes in the lookaside and the fence after pinning. They did not find the store and load of `magic_` or the fence before checking for pins, which only `test_model` finds.
+On an Apple M3 with Linux in a virtual machine, all of the tests pass: `test_regress`, with io_uring, `test_crash`, `test_hashdb` and `test_model`. With macOS, 25 of those in `test_regress` do. `changing_lookaside` and `changing_buffer` are for the memory ordering. With each new ordering weakened in turn, these found the store and load of the nodes in the lookaside and the fence after pinning. They did not find the store and load of `magic_` or the fence before checking for pins, which only `test_model` finds.
 
 With small values more threads still make writes slower, as nearly all of the time is then spent with the lock. Runs vary: the 256 is 155 to 170 in others.
 
@@ -260,6 +260,5 @@ A mistake would be a key which is occasionally not found, or the wrong data, und
 
 ## What remains
 
-- Run all of the tests on ARM with Linux.
 - Reserving space for small values, and moving entries to the index, still need `Gen::mutex_`.
-- If the function for a value throws, the record becomes one which removes itself. With `chain_collisions_`, if another value for the key was written meanwhile then `next()` does not get past it to older ones, and after a crash the older value may be gone.
+- With `chain_collisions_` the function for a value writes to a temporary buffer, before anything is reserved, so that if it throws there is nothing which a later value could refer to. Otherwise the record becomes one which removes itself.

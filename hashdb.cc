@@ -127,7 +127,6 @@ int HDB::foreach_slice(void *(*pfn)(Doer *)) {
   }                                \
   static int _op##_slices(HDB *hdb) { return hdb->foreach_slice(do_##_op); }
 
-DO_SLICE(init);
 DO_SLICE(open);
 DO_SLICE(verify);
 // DO_SLICE(close);
@@ -165,6 +164,13 @@ static void *sync_main(void *data) {
   return nullptr;
 }
 
+static std::vector<Gen *> all_gens(HDB *hdb) {
+  std::vector<Gen *> all;
+  for (const auto &s : hdb->slice_)
+    for (const auto &g : s->gen_) all.push_back(g.get());
+  return all;
+}
+
 int HashDB::open(int options) {
   HDB *hdb = ((HDB *)this);
   hdb->read_only_ = (options & HDB_READ_ONLY) ? true : false;
@@ -182,7 +188,18 @@ int HashDB::open(int options) {
   size_t gens = 0;
   for (const auto &s : hdb->slice_) gens += s->gen_.size();
   hdb->io_pool_ = std::make_unique<ThreadPool>(2 * gens);
-  int r = open_slices(hdb);
+  int r = 0;
+  auto all = all_gens(hdb);
+  hdb->finish_clearing_ = false;
+  if (!all.empty()) {
+    Header *h = (Header *)new_aligned(SAFE_BLOCK_SIZE);
+    hdb->finish_clearing_ = !all[0]->read_disk_header(h) && h->magic_ == HDB_MAGIC && h->clearing_ == CLEARING_COMMITTED;
+    delete_aligned(h);
+  }
+  if (hdb->finish_clearing_) {  // the first one last, as for reinitialize()
+    for (auto g = all.rbegin(); g != all.rend() && !r; ++g) r = (*g)->open();
+  } else
+    r = open_slices(hdb);
   if (!r) {
     assert(!hdb->sync_thread_.joinable());
     hdb->exiting_ = 0;
@@ -194,7 +211,18 @@ int HashDB::open(int options) {
 
 int HashDB::reinitialize() {
   HDB *hdb = ((HDB *)this);
-  return init_slices(hdb);
+  if (hdb->read_only_) return -1;
+  std::lock_guard<std::mutex> lock(hdb->reinitialize_mutex_);
+  auto all = all_gens(hdb);
+  if (all.empty()) return 0;
+  // Those which are only prepared are not cleared on opening, unless the first is committed.  So clear that one last.
+  for (size_t i = 1; i < all.size(); i++)
+    if (all[i]->set_clearing(CLEARING_PREPARED)) return -1;
+  if (all[0]->set_clearing(CLEARING_COMMITTED)) return -1;
+  int r = 0;
+  for (auto g = all.rbegin(); g != all.rend(); ++g)
+    if ((r = (*g)->init())) break;
+  return r;
 }
 
 int HashDB::read(uint64_t key, std::vector<Extent> &hit) {

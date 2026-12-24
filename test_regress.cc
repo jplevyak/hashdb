@@ -80,11 +80,51 @@ extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
   return r < 0 ? r : r + first;
 }
 
+// Power loss after a number of writes, some or all of those which were not synced are lost.
+struct UnsyncedWrite {
+  int fd;
+  off_t offset;
+  std::vector<char> old;
+};
+static std::vector<UnsyncedWrite> unsynced;
+static std::mutex unsynced_mutex;
+static int writes_left = -1;  // < 0 for never
+static int lose = 0;          // of each 2 sectors
+static bool real_sync = true;  // not needed if the power loss is emulated
+
+static void before_write(int fd, size_t count, off_t offset) {
+  std::lock_guard<std::mutex> lock(unsynced_mutex);
+  if (writes_left < 0) return;
+  if (!writes_left--) {
+    std::mt19937_64 rng(offset + count);
+    char *b = (char *)new_aligned(SAFE_BLOCK_SIZE);
+    for (auto w = unsynced.rbegin(); w != unsynced.rend(); ++w)
+      for (size_t i = 0; i < w->old.size(); i += SAFE_BLOCK_SIZE) {
+        if ((int)(rng() % 2) >= lose) continue;
+        memcpy(b, &w->old[i], SAFE_BLOCK_SIZE);
+        if (syscall(SYS_pwrite64, w->fd, b, SAFE_BLOCK_SIZE, w->offset + i) != SAFE_BLOCK_SIZE) _exit(1);
+      }
+    _exit(0);
+  }
+  char *b = (char *)new_aligned(ROUND_TO(count, SAFE_BLOCK_SIZE));
+  if (syscall(SYS_pread64, fd, b, count, offset) != (ssize_t)count) _exit(1);
+  unsynced.push_back({fd, offset, std::vector<char>(b, b + count)});
+  delete_aligned(b);
+}
+
+extern "C" int fdatasync(int fd) {
+  int r = real_sync ? syscall(SYS_fdatasync, fd) : 0;
+  std::lock_guard<std::mutex> lock(unsynced_mutex);
+  std::erase_if(unsynced, [&](auto &w) { return w.fd == fd; });
+  return r;
+}
+
 extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   if (is_direct(fd) && misaligned(buf, count, offset)) {
     errno = EINVAL;
     return -1;
   }
+  before_write(fd, count, offset);
   ssize_t r = syscall(SYS_pwrite64, fd, buf, count, offset);
   off_t h = hold_offset;
   if (h >= offset && h < offset + (off_t)count) {
@@ -958,6 +998,63 @@ static void reinitialize() {
   db = HashDB::create();
   CHECK(!db->slice("s0", SIZE) && !db->reinitialize() && !db->open());
   CHECK(get(db.get(), 5004) == 1);
+}
+
+// After a crash in reinitialize(), or while completing it on opening, either all of the values are there or none.
+static void reinitialize_crash() {
+  const int KEYS = 9, SLICES = 3;
+  int kept = 0, cleared = 0;
+  real_sync = false;
+  auto run = [&](int writes, auto f) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+      alarm(TIMEOUT);
+      f([&] { writes_left = writes; });
+      _exit(3);
+    }
+    int status = -1;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3);
+    return WEXITSTATUS(status) == 3;  // it completed
+  };
+  for (bool before_open : {false, true})
+    for (lose = 1; lose <= (before_open ? 1 : 2); lose++) {
+      bool completed = false;
+      for (int writes = 0; !completed; writes++) {
+        auto db = open_db(0, 0, SLICES);
+        CHECK(!db->reinitialize());
+        for (int k = 0; k < KEYS; k++) CHECK(!put(db.get(), k, "old", Mode::Flush));
+        CHECK(!db->close());
+        completed = run(writes, [&](auto arm) {
+          auto db = HashDB::create();
+          for (int i = 0; i < SLICES; i++) CHECK(!db->slice(("s" + std::to_string(i)).c_str(), SIZE));
+          if (!before_open) CHECK(!db->open());
+          arm();
+          CHECK(!db->reinitialize());
+          db.release();
+        });
+        if (writes % 2)
+          run(writes / 2 % 7, [&](auto arm) {
+            arm();
+            open_db(0, 0, SLICES).release();
+          });
+        db = open_db(0, 0, SLICES);
+        int n = 0;
+        for (int k = 0; k < KEYS; k++) n += has(db.get(), k, "old");
+        printf("before %d lose %d after %d writes: %d\n", before_open, lose, writes, n);
+        CHECK(n == 0 || n == KEYS);
+        CHECK(!completed || !n);
+        (n ? kept : cleared)++;
+        for (int k = 0; k < SLICES; k++) CHECK(!put(db.get(), 100 + k, "new", Mode::Flush));
+        CHECK(!db->close());
+        db = open_db(0, 0, SLICES);  // it is only done once
+        for (int k = 0; k < SLICES; k++) CHECK(has(db.get(), 100 + k, "new"));
+        CHECK(!db->close());
+      }
+    }
+  lose = 0;
+  CHECK(kept > 3 && cleared > 3);
 }
 
 static void reinitialize_concurrently() {
@@ -1922,6 +2019,32 @@ static void write_while_copying() {
   CHECK(has(db.get(), 1, v) && get(db.get(), 2) == 1 && has(db.get(), 3, "flush") && has(db.get(), 4, "next buffer"));
 }
 
+// If the function for a value throws, the older ones can still be reached from those which were written meanwhile.
+static void chain_after_throw() {
+  auto db = HashDB::create();
+  db->chain_collisions_ = true;
+  CHECK(!db->slice(".", SIZE) && !db->open());
+  uint64_t key = 1;
+  CHECK(!put(db.get(), 1, "old", Mode::Flush));
+  bool caught = false;
+  try {
+    db->write(&key, 1, 100, [&](std::span<uint8_t>) -> uint64_t {
+      CHECK(!put(db.get(), 1, "new"));
+      throw 1;
+    }, Mode::Async);
+  } catch (int) {
+    caught = true;
+  }
+  auto check = [&] {
+    Hits hits, older;
+    CHECK(caught && !db->read(1, hits) && hits.size() == 1 && !memcmp(hits[0].data, "new", 3));
+    CHECK(!db->next(1, hits[0].data, older) && older.size() == 1 && !memcmp(older[0].data, "old", 3));
+  };
+  check();
+  CHECK(!put(db.get(), 2, "", Mode::Flush));
+  check();
+}
+
 // The older value can be read until the new one is complete.
 static void chain_while_copying() {
   auto db = HashDB::create();
@@ -2120,7 +2243,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(clean_overflow), T(recover_full_sector),
     T(changing_lookaside), T(changing_buffer),
     T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
-    T(chain_while_copying),
+    T(chain_while_copying), T(chain_after_throw), T(reinitialize_crash),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
 #undef T
 };

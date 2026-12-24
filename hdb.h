@@ -18,6 +18,8 @@ class HDB : public HashDB {
   std::thread sync_thread_;
   std::condition_variable sync_condition_;
   int exiting_{0};
+  bool finish_clearing_{false};  // on open, see Header::clearing_
+  std::mutex reinitialize_mutex_;
 
   int foreach_slice(void *(*pfn)(Doer *));
   void free_slices();

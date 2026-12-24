@@ -221,6 +221,13 @@ COPYRIGHT.i: LICENSE
 	rm -f COPYRIGHT.i
 	head -1 LICENSE | sed s/\"/\\\\\"/g | sed s/\^/\"/g | sed s/$$/\\\\n\"/g > $@
 
+# does not run the tests
+install: $(LIBRARY) $(EXECUTABLES)
+	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include/$(MODULE)
+	install -m 755 $(EXECUTABLES) $(DESTDIR)$(PREFIX)/bin
+	install -m 644 $(LIBRARY) $(DESTDIR)$(PREFIX)/lib
+	install -m 644 hashdb.h threadpool.h $(DESTDIR)$(PREFIX)/include/$(MODULE)
+
 test: $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC) $(MODEL_EXEC)
 	./$(MODEL_EXEC)
 	./$(TEST_EXEC)

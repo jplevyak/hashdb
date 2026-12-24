@@ -136,7 +136,12 @@ struct Header {
   // the data area if these had wrapped.  Reads of such data verify the hash: 2 is for all data, 1 for data from
   // the previous pass.  Decremented on starting a pass.
   uint32_t unverified_;
+  // For HashDB::reinitialize(), so that after a crash either everything is cleared or nothing.  First this is set to
+  // PREPARED for all generations, and then for the first to COMMITTED, on which all of these are to be cleared.
+  uint32_t clearing_;
 };
+#define CLEARING_PREPARED 1
+#define CLEARING_COMMITTED 2
 
 struct Index {
   uint64_t offset_ : 32;  // ATOMIC_WRITE_SIZE * 2^32

@@ -50,6 +50,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 ### 1. Initialization and Open
 *   **Init**: `HDB::slice()` creates [Slice](slice.cc#31-108) objects. `Slice::init()` creates [Gen](gen.h#139-140) objects.
 *   **Open**: `HDB::open()` iterates through slices and generations to parallelize loading. Each [Gen](gen.h#139-140) memory-maps its index and header.
+*   **Reinitialize**: `Header::clearing_` is set to prepared for every Generation, then to committed for the first, and only then are these cleared, the first one last. `open()` completes this if the first is committed, and otherwise ignores those which are prepared. So after a crash either everything is cleared or nothing.
 *   **Recovery**: If a crash is detected (mismatched phases/serials), `Gen::recovery()` scans the log from the last known good commit point to replay [LogEntry](hashdb_internal.h#197-204) records and rebuild the [Lookaside](hashdb_internal.h#166-173) or [Index](hashdb_internal.h#161-162).
 
 ### 2. Write Path (`HashDB::write`)

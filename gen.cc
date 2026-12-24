@@ -193,10 +193,10 @@ int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
   return 0;
 }
 
-int Gen::init_header() {
+int Gen::init_header(bool keep_layout) {
   uint64_t serial = std::chrono::high_resolution_clock::now().time_since_epoch().count();
   uint32_t data_per_index = hdb()->init_data_per_index_;
-  if (opened_) {  // keep the layout, and never go back to earlier serials
+  if (keep_layout) {  // and never go back to earlier serials
     data_per_index = header_->data_per_index_;
     serial = std::max<uint64_t>(serial, header_->write_serial_ + RECOVERY_SERIAL_SKIP);
   } else if (compute_sizes(0, data_per_index))
@@ -338,8 +338,8 @@ void Gen::init_sector(int s) {
   sector_state_[s].store(state + 2 * SECTOR_CHANGE, std::memory_order_release);
 }
 
-int Gen::_init() {
-  if (init_header()) return -1;
+int Gen::_init(bool keep_layout) {
+  if (init_header(keep_layout)) return -1;
   init_index();
   init_committed();
   header_->clean_ = 1;
@@ -349,6 +349,36 @@ int Gen::_init() {
 int Gen::init() {
   std::lock_guard<std::mutex> lock(mutex_);
   return opened_ ? reinit() : _init();
+}
+
+// The header on disk, which may be used before opening.
+int Gen::read_disk_header(Header *h) {
+  if (!opened_) {
+    size_ = ROUND_DOWN_SAFE_BLOCK_SIZE(slice_->size_ / slice_->gen_.size());
+    set_header_offset();
+  }
+  if (pread(slice_->fd_, h, SAFE_BLOCK_SIZE, header_offset_) == SAFE_BLOCK_SIZE) return 0;
+  hdb()->err("unable to read header for gen %d '%s'", igen_, slice_->pathname_);
+  return -1;
+}
+
+// Change only this in the header on disk, and make it durable.  There is nothing to do if there is no database there.
+int Gen::set_clearing(uint32_t clearing) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  begin_index_sync();  // nothing else writes the header
+  Header *h = (Header *)new_aligned(SAFE_BLOCK_SIZE);
+  int r = read_disk_header(h);
+  if (!r && h->magic_ == HDB_MAGIC && h->major_version_ == HDB_MAJOR_VERSION) {
+    h->clearing_ = clearing;
+    if (pwrite(slice_->fd_, h, SAFE_BLOCK_SIZE, header_offset_) != (ssize_t)SAFE_BLOCK_SIZE || datasync()) {
+      hdb()->err("unable to save header for gen %d '%s'", igen_, slice_->pathname_);
+      r = -1;
+    }
+    if (opened_) header_->clearing_ = sync_header_->clearing_ = r ? 0 : clearing;  // it may be written again before then
+  }
+  delete_aligned(h);
+  end_index_sync();
+  return r;
 }
 
 // Discard everything, including what has not been written yet, while other threads may be using the database.
@@ -367,7 +397,7 @@ int Gen::reinit() {
   for (auto &b : wbuf_) b.writing_ = 1;
   for (auto &b : lbuf_) b.writing_ = 1;
   io_error_ = false;
-  init_header();
+  init_header(true);
   init_index();
   // Skip at least one entire pass, as reads in progress are of data which is gone.  Only after the index was cleared,
   // as the old entries would seem to be for the pass which was skipped.
@@ -564,7 +594,17 @@ int Gen::open() {
       goto Lerror;
     }
     if (compute_sizes(header_->size_, header_->data_per_index_)) goto Lerror;
-    if (load_index()) goto Lerror;
+    if (header_->clearing_ && hdb()->finish_clearing_) {
+      if (hdb()->read_only_) {
+        hdb()->err("reinitialize was interrupted, open for writing to complete it, gen %d '%s'", igen_,
+                   slice_->pathname_);
+        goto Lerror;
+      }
+      if (_init(true)) goto Lerror;
+    } else {
+      header_->clearing_ = 0;  // it was interrupted before anything was cleared
+      if (load_index()) goto Lerror;
+    }
   }
   for (auto &b : lbuf_) {
     b.start_ = (uint8_t *)new_aligned(log_buffer_size_);
