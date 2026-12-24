@@ -1,4 +1,5 @@
 #include "blake3_impl.h"
+#include <string.h>
 
 INLINE uint32_t rotr32(uint32_t w, uint32_t c) {
   return (w >> c) | (w << (32 - c));
@@ -17,11 +18,16 @@ INLINE void g(uint32_t *state, size_t a, size_t b, size_t c, size_t d,
 }
 
 INLINE void round_fn(uint32_t state[16], const uint32_t *msg, size_t round) {
+  // Select the message schedule based on the round.
   const uint8_t *schedule = MSG_SCHEDULE[round];
+
+  // Mix the columns.
   g(state, 0, 4, 8, 12, msg[schedule[0]], msg[schedule[1]]);
   g(state, 1, 5, 9, 13, msg[schedule[2]], msg[schedule[3]]);
   g(state, 2, 6, 10, 14, msg[schedule[4]], msg[schedule[5]]);
   g(state, 3, 7, 11, 15, msg[schedule[6]], msg[schedule[7]]);
+
+  // Mix the rows.
   g(state, 0, 5, 10, 15, msg[schedule[8]], msg[schedule[9]]);
   g(state, 1, 6, 11, 12, msg[schedule[10]], msg[schedule[11]]);
   g(state, 2, 7, 8, 13, msg[schedule[12]], msg[schedule[13]]);
@@ -32,7 +38,22 @@ INLINE void compress_pre(uint32_t state[16], const uint32_t cv[8],
                          const uint8_t block[BLAKE3_BLOCK_LEN],
                          uint8_t block_len, uint64_t counter, uint8_t flags) {
   uint32_t block_words[16];
-  load_block_words(block, block_words);
+  block_words[0] = load32(block + 4 * 0);
+  block_words[1] = load32(block + 4 * 1);
+  block_words[2] = load32(block + 4 * 2);
+  block_words[3] = load32(block + 4 * 3);
+  block_words[4] = load32(block + 4 * 4);
+  block_words[5] = load32(block + 4 * 5);
+  block_words[6] = load32(block + 4 * 6);
+  block_words[7] = load32(block + 4 * 7);
+  block_words[8] = load32(block + 4 * 8);
+  block_words[9] = load32(block + 4 * 9);
+  block_words[10] = load32(block + 4 * 10);
+  block_words[11] = load32(block + 4 * 11);
+  block_words[12] = load32(block + 4 * 12);
+  block_words[13] = load32(block + 4 * 13);
+  block_words[14] = load32(block + 4 * 14);
+  block_words[15] = load32(block + 4 * 15);
 
   state[0] = cv[0];
   state[1] = cv[1];

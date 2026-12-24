@@ -133,7 +133,22 @@ AUX_FILES = $(MODULE)/Makefile $(MODULE)/LICENSE $(MODULE)/README
 
 LIB_SRCS = hashdb.cc prime.cc slice.cc gen.cc
 LIB_CSRCS = blake3.c blake3_portable.c blake3_dispatch.c
-LIB_OBJS = $(LIB_SRCS:%.cc=%.o) $(LIB_CSRCS:%.c=%.o)
+
+# BLAKE3 selects the version for the CPU when it runs, from those for the architecture.
+BLAKE3_X86 = $(filter x86_64 amd64,$(ARCH))
+ifeq ($(OS_TYPE),CYGWIN)
+BLAKE3_X86 =
+endif
+ifneq ($(BLAKE3_X86),)
+LIB_SSRCS = blake3_sse2_x86-64_unix.S blake3_sse41_x86-64_unix.S blake3_avx2_x86-64_unix.S blake3_avx512_x86-64_unix.S
+else
+BLAKE3_FLAGS = -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
+endif
+ifneq ($(filter aarch64 arm64,$(ARCH)),)
+LIB_CSRCS += blake3_neon.c
+endif
+
+LIB_OBJS = $(LIB_SRCS:%.cc=%.o) $(LIB_CSRCS:%.c=%.o) $(LIB_SSRCS:%.S=%.o)
 
 TEST_LIB_SRCS = test.cc test_regress.cc test_crash.cc
 TEST_LIB_OBJS = $(TEST_LIB_SRCS:%.cc=%.o)
@@ -158,7 +173,7 @@ endif
 
 ALL_SRCS = $(LIB_SRCS) $(LIB_SRCS) $(TEST_LIB_SRCS)
 DEPEND_SRCS = $(ALL_SRCS)
-DEPS = $(ALL_SRCS:%.cc=%.d) $(LIB_CSRCS:%.c=%.d)
+DEPS = $(ALL_SRCS:%.cc=%.d) $(LIB_CSRCS:%.c=%.d) $(LIB_SSRCS:%.S=%.d)
 
 all: $(LIBRARY) test LICENSE.i COPYRIGHT.i
 
@@ -172,6 +187,9 @@ version.o: version.cc
 $(LIB_OBJS) $(TEST_LIB_OBJS): Makefile
 
 %.o: %.c
+	$(CC) $(CFLAGS) $(BLAKE3_FLAGS) -c $< -o $@
+
+%.o: %.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(LIBRARY):  $(LIB_OBJS)

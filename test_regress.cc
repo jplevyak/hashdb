@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <format>
 #include <map>
 #include <random>
 #include <string>
@@ -490,6 +491,38 @@ static void hashes() {
   CHECK(get(db.get(), 1) == -1 && has(db.get(), 2, v) && get(db.get(), 3) == 1);
 }
 
+// The official test vectors, databases can not be read if these change.  Uses the version for this CPU.
+static void blake3_vectors() {
+  const std::vector<std::pair<size_t, std::string>> vectors = {
+      {0, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"},
+      {1, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"},
+      {1023, "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"},
+      {1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"},
+      {1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"},
+      {2049, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"},
+      {4097, "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"},
+      {8193, "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"},
+      {16384, "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"},
+      {31744, "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"},
+      {102400, "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"},
+  };
+  for (auto &[len, expected] : vectors) {
+    std::vector<uint8_t> v(len);
+    for (size_t i = 0; i < len; i++) v[i] = i % 251;
+    for (size_t first : {(size_t)0, std::min<size_t>(len, 48), len / 2}) {
+      blake3_hasher h;
+      uint8_t out[BLAKE3_OUT_LEN];
+      std::string hex;
+      blake3_hasher_init(&h);
+      blake3_hasher_update(&h, v.data(), first);
+      blake3_hasher_update(&h, v.data() + first, len - first);
+      blake3_hasher_finalize(&h, out, BLAKE3_OUT_LEN);
+      for (uint8_t b : out) hex += std::format("{:02x}", b);
+      CHECK(hex == expected);
+    }
+  }
+}
+
 static void default_size() {
   CHECK(!put(open_db().get(), 3, "three", Mode::Flush));  // destroyed without close()
   auto db = HashDB::create();
@@ -795,7 +828,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),
     T(overwritten_during_read), T(smaller_size), T(reinitialize), T(reinitialize_concurrently),
     T(sector_sizes),      T(partly_filled_block), T(odd_buffer_size),
-    T(read_before_overwrite), T(hashes),
+    T(read_before_overwrite), T(hashes), T(blake3_vectors),
 #undef T
 };
 
