@@ -1241,7 +1241,8 @@ static Index index_entry(Gen *g, uint64_t key) {
 static void next_pass(HashDB *db, uint64_t *key) {
   Gen *g = ((HDB *)db)->slice_[0]->gen_[0].get();
   uint64_t pass = g->submitted_ / g->data_size_;
-  while (g->submitted_ / g->data_size_ == pass) CHECK(!put(db, (*key)++, std::string(100000, 'n'), Mode::Flush));
+  while (g->submitted_ / g->data_size_ == pass) CHECK(!put(db, (*key)++, std::string(100000, 'n')));
+  CHECK(!put(db, (*key)++, "", Mode::Flush));
   CHECK(g->submitted_ / g->data_size_ == pass + 1 && g->submitted_ % g->data_size_ < g->data_size_ / 4);
 }
 
@@ -1262,7 +1263,7 @@ static void read_while_cleaning() {
   });
   while (g->submitted_ == start) usleep(100);
   usleep(100000);
-  CHECK(!g->begin_disk_read(i).from_disk);
+  CHECK(!g->begin_disk_read(i, g->committed_).from_disk);
   shard_lock.unlock();
   t.join();
   CHECK(get(db.get(), 1) == 1);
@@ -1282,7 +1283,7 @@ static void reinitialize_during_read() {
     std::unique_lock<std::mutex> shard_lock(g->key_shard(1).mutex);
     std::thread t([&] { CHECK(!db->reinitialize()); });
     usleep(100000);
-    DataRead r = g->begin_disk_read(i);
+    DataRead r = g->begin_disk_read(i, g->committed_);
     shard_lock.unlock();
     if (r.from_disk) {
       r.buf = new_aligned(r.bytes);
@@ -1306,7 +1307,7 @@ static void unverified_after_crash() {
   uint64_t n = 1000;
   auto db = open_db(1024);
   Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
-  auto unverified = [&](uint64_t key) { return g->begin_disk_read(index_entry(g, key)).unverified; };
+  auto unverified = [&](uint64_t key) { return g->begin_disk_read(index_entry(g, key), g->committed_).unverified; };
   CHECK(!put(db.get(), 3, "three", Mode::Flush));
   CHECK(unverified(1) && unverified(2) && unverified(3));
   // Damage one of the values.
@@ -1332,6 +1333,282 @@ static void unverified_after_crash() {
   CHECK(!db->close());
 }
 
+// Find a key without the mutex, calling a function once at one of the steps, and read what was found.
+static int get_unlocked(Gen *g, uint64_t key, int at, std::function<void()> f, std::vector<std::string> *values) {
+  Hits hits;
+  std::vector<DataRead> reads;
+  bool done = false;
+  g->begin_read(key, reads, [&](int step) {
+    if (step != at || done) return;
+    done = true;
+    f();
+  });
+  CHECK(done);
+  for (auto &r : reads) {
+    if (r.from_disk) g->read_from_disk(r);
+    CHECK(add_hit(r.from_disk ? g->finish_read(r) : r.data, key, hits));
+  }
+  for (auto &h : hits) {
+    values->emplace_back((char *)h.data, h.len);
+    free(PTR_TO_DATA(h.data));
+  }
+  return reads.size();
+}
+
+static uint64_t locked_reads(Gen *g) {
+  uint64_t n = 0;
+  for (auto &s : g->shard_) {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    n += s.locked_reads;
+  }
+  return n;
+}
+
+// The index of a sector changes in the middle of a lookup which does not have the mutex.
+static void changed_during_lookup() {
+  for (int step = 0; step <= 3; step++) {
+    auto db = open_db(1024);
+    CHECK(!db->reinitialize());  // from the previous step
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    auto key = [](uint64_t i) { return (i + 1) << 48 | 1; };  // all for the same bucket
+    auto remove = [&](uint64_t k) {
+      Hits hits;
+      CHECK(!db->read(k, hits) && hits.size() == 1);
+      CHECK(!db->remove(hits[0].data, Mode::Flush));
+      db->free_chunk(hits[0].data);
+    };
+    std::vector<std::string> v;
+    // The last is the head of the overflow list, and is moved to the bucket when one there is removed.
+    const uint64_t last = ELEMENTS_PER_BUCKET + 2;
+    for (uint64_t i = 0; i <= last; i++) CHECK(!put(db.get(), key(i), std::to_string(i), Mode::Flush));
+    uint64_t locked = locked_reads(g);
+    CHECK(get_unlocked(g, key(last), step, [] {}, &v) == 1 && v.size() == 1 && locked_reads(g) == locked);
+    // The link to it is from an entry which moves to the free list.
+    v.clear();
+    get_unlocked(g, key(last - 1), step, [&] { remove(key(last)); }, &v);
+    CHECK(v.size() == 1 && v[0] == std::to_string(last - 1));
+    // It moves to the bucket, and its old place is used by another key.
+    v.clear();
+    get_unlocked(g, key(last - 1), step, [&] {
+      remove(key(0));
+      CHECK(!put(db.get(), key(40), "40", Mode::Flush));
+    }, &v);
+    CHECK(v.size() == 1 && v[0] == std::to_string(last - 1));
+    // Its own entry is replaced by one for another key.
+    v.clear();
+    get_unlocked(g, key(3), step, [&] {
+      remove(key(3));
+      CHECK(!put(db.get(), key(50), "50", Mode::Flush));
+    }, &v);
+    CHECK(v.empty() || (v.size() == 1 && v[0] == "3"));
+    CHECK(get(db.get(), key(3)) == 1);
+    // It is not known yet, so needs the mutex if found.
+    v.clear();
+    get_unlocked(g, key(60), step, [&] { CHECK(!put(db.get(), key(60), "60")); }, &v);
+    CHECK(v.empty() || (v.size() == 1 && v[0] == "60"));
+    CHECK(has(db.get(), key(60), "60"));
+    CHECK(!db->close());
+  }
+}
+
+// Passes are started, or the database is cleared, in the middle of a lookup which does not have the mutex.
+static void pass_during_lookup() {
+  for (int step = 0; step <= 3; step++) {
+    auto db = open_db(1024);
+    CHECK(!db->reinitialize());  // from the previous step
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    std::vector<std::string> v;
+    uint64_t n = 1000;
+    for (int phase = 0; phase < 2; phase++) {
+      if (phase) next_pass(db.get(), &n);
+      CHECK(!put(db.get(), 1, "cleared", Mode::Flush));
+      get_unlocked(g, 1, step, [&] { CHECK(!db->reinitialize()); }, &v);
+      CHECK(v.empty());
+    }
+    CHECK(!put(db.get(), 1, "old", Mode::Flush));
+    std::vector<DataRead> reads;
+    bool done = false;
+    g->begin_read(1, reads, [&](int s) {
+      if (s != step || done) return;
+      done = true;
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      uint64_t start = g->committed_;
+      g->set_committed(0, g->committed_write_serial_, 1);
+      g->submitted_ = start + 2 * g->data_size_;
+      g->set_committed(g->data_size_ / 2, g->committed_write_serial_, 0);
+    });
+    CHECK(done);
+    for (auto &r : reads) CHECK(!r.from_disk && !r.data);  // gone, it must not seem to be from the new pass
+    ((HDB *)db.get())->crash();  // its state is no longer valid
+    db.release();
+  }
+}
+
+// When the mutex is needed.
+static void unlocked_lookups() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  CHECK(!put(db.get(), 1, "one", Mode::Flush));
+  uint64_t locked = locked_reads(g);
+  {
+    std::lock_guard<std::mutex> lock(g->key_shard(1).mutex);
+    std::thread([&] {
+      CHECK(has(db.get(), 1, "one") && get(db.get(), 1ull << 48 | 1) == 1);
+      CHECK(((HDB *)db.get())->slice_[0]->might_exist(1) && !((HDB *)db.get())->slice_[0]->might_exist(1ull << 48 | 1));
+      CHECK(get_many(db.get(), {1})[0].result == 0);
+    }).join();
+  }
+  CHECK(locked_reads(g) == locked);
+  auto unlocked = [&](uint64_t key) {
+    FoundIndexes found;
+    return g->find_unlocked(key, found, [](int) {});
+  };
+  // Not when there may be entries in the lookaside, for a write or a remove, until these have been written.
+  CHECK(unlocked(1) && !put(db.get(), 1ull << 48 | 1, "two") && !unlocked(1) && unlocked(1000));
+  CHECK(has(db.get(), 1, "one") && has(db.get(), 1ull << 48 | 1, "two") && locked_reads(g) > locked);
+  CHECK(!put(db.get(), 1000, "", Mode::Flush) && unlocked(1));
+  Hits hits;
+  CHECK(!db->read(1, hits) && !db->remove(hits[0].data) && !unlocked(1) && get(db.get(), 1) == 1);
+  CHECK(!put(db.get(), 1001, "", Mode::Flush) && unlocked(1) && get(db.get(), 1) == 1);
+  // If a buffered value is removed then nothing remains.
+  hits.clear();
+  CHECK(!put(db.get(), 1, "removed") && !unlocked(1));
+  CHECK(!db->read(1, hits) && !db->remove(hits[0].data) && unlocked(1) && get(db.get(), 1) == 1);
+  CHECK(!put(db.get(), 1002, "", Mode::Flush) && unlocked(1) && get(db.get(), 1) == 1);
+  CHECK(!put(db.get(), 1, "cleared") && !unlocked(1) && !db->reinitialize() && unlocked(1) && get(db.get(), 1) == 1);
+  {
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    SectorWriter w(g, 0);
+    CHECK(!unlocked(1));  // being changed
+    // A lookup in a list which has become a loop must end.  This can only be seen before checking the state.
+    int first = overflow_element(0, 3), second = overflow_element(0, 4);
+    g->set_overflow_present(1, 1);
+    g->set_overflow_head(1, 3);
+    for (int e : {first, second}) {
+      g->set_index(e, Index(0, 0, 1, 0, 0));
+      g->set_next(e, e == first ? 4 : 3);
+    }
+  }
+  FoundIndexes found;
+  CHECK(g->find_unlocked(1, found, [](int) {}) && found.n <= (int)std::size(found.index));
+  db.release();
+}
+
+// Read a key while it moves from the lookaside to the index, and while it is removed from there.
+static void read_while_committing() {
+  auto db = HashDB::create();
+  db->write_buffer_size_ = 64 << 10;
+  db->init_data_per_index_ = 2048;
+  CHECK(!db->slice(".", 64 << 20) && !db->open());
+  std::atomic<uint64_t> live{0}, reads{0};
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; t++)
+    threads.emplace_back([&] {
+      while (!stop) {
+        uint64_t k = live;
+        if (!k) continue;
+        std::string v;
+        int r = get(db.get(), k, &v);
+        CHECK(live != k || (!r && v == "value"));
+        reads++;
+      }
+    });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  uint64_t n = 0;
+  auto fill = [&] { CHECK(!put(db.get(), 1ull << 40 | (n += 7919), std::string(60000, 'f'))); };  // a buffer
+  for (uint64_t i = 1; std::chrono::steady_clock::now() < deadline || reads < 1000; i++) {
+    uint64_t k = i << 32 | i * 0x9E3779B9 % (1 << 30);
+    CHECK(!put(db.get(), k, "value"));
+    live = k;
+    for (int j = 0; j < 4; j++) fill();
+    live = 0;
+    Hits hits;
+    CHECK(!db->read(k, hits) && hits.size() == 1 && !db->remove(hits[0].data));
+    db->free_chunk(hits[0].data);
+    for (int j = 0; j < 4; j++) {
+      CHECK(get(db.get(), k) == 1);
+      fill();
+    }
+  }
+  stop = true;
+  for (auto &t : threads) t.join();
+  CHECK(!db->close());
+}
+
+// Lookups without the mutex as fast as possible, while the entries of the sector are changed.  This is for the memory
+// ordering, so it is most useful on ARM: x86 does not reorder these.
+static void changing_sector() {
+  auto db = open_db(1024);
+  Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+  auto key = [](uint64_t i) { return (i + 1) << 48 | 1; };  // all in the same bucket, which is of sector 0
+  const uint32_t MOVED = 100, OTHER = 101, IN_PASS = 102;
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> found{0}, changed{0};
+  auto find = [&](uint64_t k, FoundIndexes &f) { return g->find_unlocked(k, f, [](int) {}); };
+  std::unique_lock<std::mutex> lock(g->mutex_);
+  {
+    SectorWriter w(g, 0);
+    for (int i = 0; i < ELEMENTS_PER_BUCKET - 1; i++) CHECK(!g->insert_key(key(i), 0, 1, i));
+    CHECK(!g->insert_key(key(OTHER), 0, 1, OTHER) && !g->insert_key(key(MOVED), 0, 1, MOVED));
+  }
+  const uint64_t position = g->committed_ & ~1ull;
+  g->committed_ = position + 1;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; t++)
+    threads.emplace_back([&, t] {
+      FoundIndexes f;
+      for (uint64_t n = 0; !stop; n++) {
+        if ((n + t) & 1) {
+          if (!find(key(MOVED), f)) continue;
+          CHECK(f.n == 1 && f.index[0].offset_ == MOVED && f.index[0].size_ == 1);
+          found.fetch_add(1, std::memory_order_relaxed);
+        } else {  // exists only while the position is even
+          if (find(key(IN_PASS), f)) CHECK(!f.n || !(f.committed & 1));
+        }
+      }
+    });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  std::mt19937_64 rng(1);
+  auto pause = [&] {
+    for (int n = rng() % 64; n > 0; n--) std::atomic_signal_fence(std::memory_order_seq_cst);
+  };
+  while (std::chrono::steady_clock::now() < deadline || found < 1000) {
+    for (int i = 0; i < 1000; i++) {
+      {
+        SectorWriter w(g, 0);
+        g->delete_key(key(OTHER), 0, 1, OTHER);  // which moves the other from the overflow list to the bucket
+      }
+      pause();
+      {
+        SectorWriter w(g, 0);
+        CHECK(!g->insert_key(key(OTHER), 0, 1, OTHER));
+        g->delete_key(key(MOVED), 0, 1, MOVED);  // and back
+        CHECK(!g->insert_key(key(MOVED), 0, 1, MOVED));
+      }
+      pause();
+      g->committed_ = position;
+      {
+        SectorWriter w(g, 0);
+        CHECK(!g->insert_key(key(IN_PASS), 0, 1, IN_PASS));
+      }
+      pause();
+      {
+        SectorWriter w(g, 0);
+        g->delete_key(key(IN_PASS), 0, 1, IN_PASS);
+      }
+      g->committed_ = position + 1;
+      pause();
+      changed += 4;
+    }
+  }
+  stop = true;
+  for (auto &t : threads) t.join();
+  printf("%llu found, %llu changes\n", (unsigned long long)found, (unsigned long long)changed);
+  lock.release();
+  db.release();  // its state is not valid
+}
+
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
     T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
@@ -1345,6 +1622,8 @@ static const std::map<std::string, void (*)()> tests = {
     T(overwritten_torn),    T(new_file),
     T(reads_without_lock), T(never_missed), T(read_while_wrapping),
     T(read_while_cleaning), T(reinitialize_during_read), T(unverified_after_crash),
+    T(changed_during_lookup), T(pass_during_lookup), T(unlocked_lookups), T(read_while_committing),
+    T(changing_sector),
 #undef T
 };
 

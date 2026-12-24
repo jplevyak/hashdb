@@ -280,13 +280,6 @@ struct DebugLogEntry {
 #define freelist_head(_s) index(sector_to_first_element(_s) + 3)->next_
 #define freelist_head_element(_s) overflow_element(_s, freelist_head(_s))
 
-#define copy_index(x, y)                 \
-  do {                                   \
-    uint64_t n = (x)->next_;             \
-    *(uint64_t *)(x) = *(uint64_t *)(y); \
-    (x)->next_ = n;                      \
-  } while (0)
-
 #define foreach_contiguous_element(_gen, _elem, _bucket, _tmp) \
   for (int _elem = bucket_to_first_element(_bucket), _tmp = 0; _tmp < BUCKET_SIZE; _tmp++, _elem++)
 

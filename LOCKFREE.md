@@ -1,6 +1,6 @@
-# Proposal: reading the index without the lock
+# Reading the index without the lock
 
-Status: steps 1 and 2 are done, step 3 is not. The sections from "Is it worth doing?" on are the proposal as it was before these, other than where noted.
+Status: all three steps are done. The sections from "Is it worth doing?" on are the proposal as it was before these, other than "Testing", "Risks" and where noted.
 
 ## Summary
 
@@ -10,25 +10,45 @@ Atomic access to the `Index` entries is possible and cheap, but is not enough on
 
 1. **Done:** make the write position atomic, so that a read need not take the lock again after the disk.
 2. **Done:** split the lock for the index and lookaside by index sector. This is ordinary locking.
-3. **Not done:** replace the split locks for readers with a version counter for each sector (a seqlock).
+3. **Done:** replace the split locks for readers with a version counter for each sector (a seqlock).
 
-## Results of steps 1 and 2
+## Results
 
-From `make bench`, before and after, in thousands of lookups/s. On the same CPU, with one slice unless noted. Medians of three runs, with other jobs using part of the CPU.
+From `make bench`, in thousands of lookups/s. Medians of three runs with one slice, on a 16 core Ryzen 9 3950X with other jobs using part of the CPU.
 
-| Threads | Missing keys, before | after | Values in a write buffer, before | after |
-|---|---|---|---|---|
-| 1 | 28,380 | 27,483 | 6,763 | 5,872 |
-| 2 | 9,119 | 23,386 | 3,343 | 8,920 |
-| 4 | 7,088 | 34,390 | 2,464 | 15,750 |
-| 8 | 7,111 | 58,222 | 2,420 | 27,780 |
-| 16 | 6,421 | 109,622 | 2,194 | 44,314 |
-| 32 | 5,101 | 158,550 | 1,812 | 55,339 |
+**Missing keys**
 
-| 8 threads looking up missing keys | Before | After |
-|---|---|---|
-| 2 others writing | 2,077 | 44,492 |
-| 4 slices | 2,986 | 15,326 |
+| Threads | Before | Steps 1 and 2 | Step 3 |
+|---|---|---|---|
+| 1 | 28,380 | 26,460 | 29,549 |
+| 2 | 9,119 | 22,871 | 59,577 |
+| 4 | 7,088 | 35,562 | 116,455 |
+| 8 | 7,111 | 59,753 | 230,173 |
+| 16 | 6,421 | 107,105 | 395,250 |
+| 32 | 5,101 | 166,355 | 550,848 |
+| 8, and 2 writing | 2,077 | 41,010 | 85,758 |
+| 8, with 4 slices | 2,986 | 16,067 | 47,101 |
+
+**Values in a write buffer**, which still need a mutex
+
+| Threads | Before | Steps 1 and 2 | Step 3 |
+|---|---|---|---|
+| 1 | 6,763 | 5,752 | 5,625 |
+| 2 | 3,343 | 8,846 | 8,546 |
+| 4 | 2,464 | 15,038 | 14,092 |
+| 8 | 2,420 | 27,861 | 26,704 |
+| 16 | 2,194 | 44,607 | 42,977 |
+| 32 | 1,812 | 56,229 | 53,649 |
+
+Step 3, compared to steps 1 and 2:
+
+- **Missing keys:** 3 to 4 times faster with many threads and about 10% with one. This is the same as with no locking at all, which was measured by removing it with nothing writing: a median of 536,063 with 32 threads.
+- **Values in a write buffer:** up to about 5% slower, as a lookup now first finds that it needs the mutex.
+- **Reads from disk:** the same.
+- **Writes:** no difference larger than the noise. For values of 100 bytes on a RAM disk, the median of 24 runs was 5% less with one thread and 1% less with two, and the fastest quarter of the runs within about 1%.
+- **While writing, some lookups still need the mutex:** those in a sector which has a write that is not yet in the index. With both of the write buffers full, that is an estimated 10% of the sectors for this 512MB database with values of 4KB, 63% with 100 bytes, and less than 1% for either at 64GB.
+
+Steps 1 and 2, compared to before:
 
 - **One thread is slightly slower**, as each lookup now also selects the mutex: about 3% for missing keys, and 13% for values in a write buffer.
 - **Only reads from disk:** the same.
@@ -37,6 +57,10 @@ From `make bench`, before and after, in thousands of lookups/s. On the same CPU,
 
 Differences from the proposal below:
 
+- The version and the number of entries in the lookaside are in one 64-bit atomic for each sector, `sector_state_`.
+- Step 3 has no fences, other than for the disk. The entries are stored with release and loaded with acquire, which costs nothing more on x86.
+- `index()` returns a const pointer, so a change to an entry which is not an atomic store does not compile.
+- The committed position must be loaded before the version is checked again. Otherwise an entry which was removed on starting a pass could be used with the position of that pass, for which it would seem to be valid.
 - Values in a write buffer are copied while holding the mutex for the sector, the option at the end of step 2. An entry in the lookaside has a pointer to its record, so the position and phase of the buffers are not needed.
 - `set_committed()` only takes the mutex for the sectors which have something to clean.
 - On starting a pass, `committed_` is set to the end of the previous one until all sectors have been cleaned. Otherwise entries from two passes before would seem to be from the new one.
@@ -193,17 +217,20 @@ A model of only the index lookup, a scan of one bucket of a random sector with o
 A mistake would be a key which is occasionally not found, or the wrong data, under load. That is hard to notice and to reproduce. In step 3 in particular:
 
 - ThreadSanitizer reports data races, and there are none if all accesses are atomic, even when the order is wrong. It also does not support `std::atomic_thread_fence`.
-- x86 hides most missing barriers. It has to be tested on ARM hardware, not only emulated.
+- x86 hides most missing barriers. It has to be tested on ARM hardware, not only emulated, see below. `test_model` checks the ordering, but of a model of the code and not the code itself.
 
 ## Testing
 
-- **The benchmark** is `bench_lookup.cc`. Record the results before and after step 3.
+- **The benchmark** is `bench_lookup.cc`. Record the results before and after a change.
 - **Existing tests:** `test_regress` and `test_crash` with ASan and TSan, with 512 byte and 4KB sectors.
 - **Stress tests**, both in `test_regress`: `never_missed`, for keys which must be found while entries move between the lookaside, the buckets and the overflow lists, and `read_while_wrapping`, for reads while many passes are written.
 - **Tests of a single moment:** `reads_without_lock`, `read_while_cleaning`, `reinitialize_during_read` and `unverified_after_crash`, and the `overwritten_*` tests.
-- **Break it on purpose.** This was done for steps 1 and 2 in ten ways, such as not holding the mutex while moving an entry, or not checking the position after a read. The tests found eight, and the other two (cleaning a sector, or copying from a write buffer, without the mutex) were only found with ThreadSanitizer. So run the tests with that after changing the locking. For step 3 also try without checking the version, and without `pending`.
-- **For step 3**, check the reader and writer with a tool which explores the orders allowed by the C++ memory model, such as GenMC or Relacy.
+- **Break it on purpose.** This was done for steps 1 and 2 in ten ways, such as not holding the mutex while moving an entry, or not checking the position after a read. The tests found eight, and the other two (cleaning a sector, or copying from a write buffer, without the mutex) were only found with ThreadSanitizer. So run the tests with that after changing the locking.
+- **Tests of step 3:** `changed_during_lookup` and `pass_during_lookup` call a function at each step of a lookup, `unlocked_lookups` is for when the mutex is needed, and `read_while_committing` reads a key as it moves to the index. These, with the above, found all of eleven ways to break it, including not checking the version, ignoring the lookaside, and loading the position late.
+- **On ARM:** 29 of the 50 tests in `test_regress` were run on an Apple M3 with 8 cores, including all of those for reads without a lock, and pass. Missing keys: 50 M/s with one thread and 280 M/s with 8. `changing_sector` is for the memory ordering, and was also run with each ordering of step 3 weakened, one at a time. It failed within seconds for the store and load of the entries, the first load of the state and the load of the committed position. It did not for the store of the state after a change, which only `test_model` finds. With all of the loads or all of the stores weakened it still passes on x86. This was built for macOS with some changes to the tests, and without `test_crash`, as the tests need Linux.
+- **The memory ordering:** `test_model` tries every value which the C++ memory model allows each load to return, and then checks that it fails if any one of the orderings is weakened. Relacy was tried first, but in its exhaustive mode a load is at most one store out of date, so it did not find some of these.
 
-## Recommendation
+## What remains
 
-Leave it here. With steps 1 and 2 a lookup without the disk is no longer much of a limit, and all of the locking can be checked with ThreadSanitizer. Step 3 has the best numbers, but the hardest mistakes to find.
+- Run all of the tests on ARM with Linux.
+- Values in a write buffer still need a mutex. Without it, the buffer could be reused while the value is being copied, so this would need something like a version for each buffer.

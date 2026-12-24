@@ -148,7 +148,7 @@ endif
 
 LIB_OBJS = $(LIB_SRCS:%.cc=%.o) $(LIB_CSRCS:%.c=%.o) $(LIB_SSRCS:%.S=%.o)
 
-TEST_LIB_SRCS = test.cc test_regress.cc test_crash.cc
+TEST_LIB_SRCS = test.cc test_regress.cc test_crash.cc test_model.cc
 TEST_LIB_OBJS = $(TEST_LIB_SRCS:%.cc=%.o)
 
 EXECUTABLE_FILES = hashdb-cli
@@ -162,11 +162,13 @@ EXECUTABLES = $(EXECUTABLE_FILES:%=%.exe)
 TEST_EXEC = test_$(MODULE).exe
 REGRESS_EXEC = test_regress.exe
 CRASH_EXEC = test_crash.exe
+MODEL_EXEC = test_model.exe
 else
 EXECUTABLES = $(EXECUTABLE_FILES)
 TEST_EXEC = test_$(MODULE)
 REGRESS_EXEC = test_regress
 CRASH_EXEC = test_crash
+MODEL_EXEC = test_model
 endif
 
 ALL_SRCS = $(LIB_SRCS) $(TEST_LIB_SRCS) hashdb-cli.cc bench_lookup.cc
@@ -202,6 +204,9 @@ $(REGRESS_EXEC): test_regress.o $(LIB_OBJS)
 $(CRASH_EXEC): test_crash.o $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) test_crash.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
 
+$(MODEL_EXEC): test_model.o
+	$(CXX) $(CXXFLAGS) test_model.o $(LDFLAGS) -o $@ $(LIBS)
+
 hashdb-cli: hashdb-cli.o $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) hashdb-cli.o $(LDFLAGS) $(LIB_OBJS) -o $@ $(LIBS)
 
@@ -216,7 +221,8 @@ COPYRIGHT.i: LICENSE
 	rm -f COPYRIGHT.i
 	head -1 LICENSE | sed s/\"/\\\\\"/g | sed s/\^/\"/g | sed s/$$/\\\\n\"/g > $@
 
-test: $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC)
+test: $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC) $(MODEL_EXEC)
+	./$(MODEL_EXEC)
 	./$(TEST_EXEC)
 	./$(REGRESS_EXEC)
 	./$(CRASH_EXEC)
@@ -226,7 +232,7 @@ bench: bench_lookup
 	./bench_lookup
 
 clean:
-	\rm -f *.o *.d blake3/*.o blake3/*.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC) bench_lookup
+	\rm -f *.o *.d blake3/*.o blake3/*.d core *.core *.gmon LICENSE.i COPYRIGHT.i $(EXECUTABLES) $(TEST_EXEC) $(REGRESS_EXEC) $(CRASH_EXEC) $(MODEL_EXEC) bench_lookup
 
 realclean: clean
 	\rm -f *.a *.orig *.rej svn-commit.tmp

@@ -413,7 +413,7 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
       r = g->write_remove(keys.data(), d->nkeys_, &dindex);
       if (r) return r;
       for (uint64_t key : keys) {
-        std::lock_guard<std::mutex> shard_lock(g->key_shard(key).mutex);
+        SectorWriter w(g, g->key_to_sector(key));
         if (!g->delete_lookaside(key, &iindex)) g->insert_lookaside(key, &dindex, nullptr);
       }
       g->insert_log(keys.data(), d->nkeys_, &dindex);

@@ -145,6 +145,7 @@ Set these on the `HashDB` before calling `open()`:
 | `test_hashdb` | Basic operations |
 | `test_regress [name...]` | Regression tests, all or those named |
 | `test_crash [seconds [seed]]` | Random operations with simulated crashes, for 10 seconds by default |
+| `test_model` | The memory ordering for reads without a lock, using a model of it |
 
 These use the current directory. Build one with, for example, `make test_regress`.
 

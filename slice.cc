@@ -156,28 +156,8 @@ int Slice::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
 }
 
 int Slice::might_exist(uint64_t key) {
-  int buckets = gen_[0]->buckets_;
-  int b = ((uint32_t)key) % buckets;
-  uint16_t tag = KEY2TAG(key);
-  for (const auto &g : gen_) {
-    IndexShard &shard = g->key_shard(key);
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    if (const std::vector<LookasideEntry> *la = shard.lookaside.find(key))
-      for (auto &l : *la)
-        if (!l.index.next_) return 1;
-    foreach_contiguous_element(g.get(), e, b, tmp) {
-      Index *i = g->index(e);
-      if (i->tag_ == tag && i->size_) {
-        return 1;
-      }
-    }
-    foreach_overflow_element(g.get(), e, b, tmp) {
-      Index *i = g->index(e);
-      if (i->tag_ == tag && i->size_) {
-        return 1;
-      }
-    }
-  }
+  for (const auto &g : gen_)
+    if (g->might_exist(key)) return 1;
   return 0;
 }
 
