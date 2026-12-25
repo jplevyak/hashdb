@@ -29,8 +29,14 @@ class HashDB {
   //   Fifo: they are overwritten.
   //   Cache: as Fifo, but values which are read while old are written again, so what is in use is kept.  Also write()
   //     replaces other values for the key(s), as replace(), unless write_adds_ is set.
+  //   Database: nothing is lost.  Values in use are written again before they would be overwritten, and once these use
+  //     fill_limit_ of the space, writes return ERROR_FULL.  write() replaces, as for Cache.
   // This is stored when a database is created.  Stored uses that, or Fifo for a new one.
-  enum class Retention { Stored, Fifo, Cache };
+  enum class Retention { Stored, Fifo, Cache, Database };
+
+  // From write() and replace() for Retention::Database.  Other errors are -1.  remove() is still possible.
+  static const int ERROR_FULL = -2;        // the values in use have reached fill_limit_
+  static const int ERROR_INDEX_FULL = -3;  // there is no space in the index for a key, see init_data_per_index_
 
   struct Extent {
     void *data;
@@ -132,7 +138,8 @@ class HashDB {
   int sync_wait_msec_ = 50;
   bool chain_collisions_ = false;  // for write-only only
   // For a new database.  To open an existing one it must be the same or Stored.  To change it, call reinitialize() before
-  // open(), which clears the database.
+  // open(), which clears the database.  The exception is that opening a Fifo or Cache with Database changes it, and keeps
+  // the values, if these are within fill_limit_ and it was not in use during a crash since most of it was written.
   Retention retention_ = Retention::Stored;
   // For Retention::Cache.  A value is written again if it is read when in the oldest part of the data, of this size.  With
   // more fewer values are lost between reads, but values which are often read are written more often.
@@ -140,6 +147,9 @@ class HashDB {
   // At most this many bytes are written again for each byte written otherwise, so nothing if there are only reads.
   double refresh_limit_ = 1;
   bool write_adds_ = false;  // write() adds a value, as for Retention::Fifo
+  // For Retention::Database, the most of the space for data which may be in use, up to 0.9.  With a part u in use, up to
+  // 1 / (1 - u) bytes are written for each byte of new values.
+  double fill_limit_ = 0.8;
   bool check_hash_ = false;       // Verify blake3 hash on read from disk
   bool read_only_ = false;        // Read only mode
   int io_uring_threads_ = 4;      // for reads of many keys, 0 to use the thread pool

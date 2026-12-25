@@ -177,7 +177,7 @@ int Slice::write(uint64_t *key, int nkeys, uint64_t value_len, HashDB::Serialize
   }
   {
     std::lock_guard<std::mutex> lock(g->mutex_);
-    if (g->reserve(key, nkeys, value_len, &r)) return -1;
+    if (int res = g->reserve(key, nkeys, value_len, &r)) return res;
   }
   g->complete(r, value_len, serializer);
   if (mode == HashDB::SyncMode::Async) return 0;

@@ -13,7 +13,7 @@ A persistent key-value store for C++, for 64-bit keys and values of up to about 
 
 `hashdb` differs from most key-value stores in ways that matter:
 
-- **When it is full, new values overwrite the oldest ones.** This is not an error. The size must be large enough for everything you want to keep, or your application must be able to lose old values, like a cache.
+- **By default, when it is full new values overwrite the oldest ones.** This is not an error. The size must be large enough for everything you want to keep, or your application must be able to lose old values, like a cache. To keep everything create it as a database, see `retention_` below.
 - **Writing a key again adds a value, it does not replace the old one.** `read()` returns all the values for a key, in no particular order. To replace a value use `replace()`.
 - **Keys are not hashed.** The low 32 bits select the place in the index and the high 16 bits are compared before reading from disk, so keys should be well distributed, such as the output of a hash function.
 - **`slice()` exits the process** if a path can not be opened.
@@ -116,6 +116,7 @@ If writing to disk fails, `Async` writes which have already returned may be lost
   ```
 - **Replacing a value:** `replace(key, data, len)` removes any other values for the key. Reads find the old value or the new one, also after a crash. If the old value is on disk this first reads the start of it.
 - **Cache:** set `retention_` to `HashDB::Retention::Cache` when creating a database. Values which are read when in the oldest quarter of the data are written again, so those in use are kept. Other values are lost once new ones need the space. Also `write()` replaces other values for the key, as `replace()`.
+- **Database:** set `retention_` to `HashDB::Retention::Database`, so that nothing is lost. Values in use are written again before they would be overwritten. Once 80% of the space is in use `write()` returns `ERROR_FULL`, until values are removed. This is new, so keep a copy of anything important. See [RETENTION.md](RETENTION.md).
 - **Callbacks:** `read()`, `write()`, `replace()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` or `replace()` must stay valid until then.
 - **Building a value in place:** `write()` accepts a function which fills in the buffer, avoiding a copy.
 - **Clearing the database:** `reinitialize()`. If this is interrupted by a crash then either everything is cleared, or nothing.
@@ -138,10 +139,11 @@ Set these on the `HashDB` before calling `open()`:
 | `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
 | `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |
 | `concurrency_` | 100 | Threads per slice for callbacks |
-| `retention_` | `Stored` | `Fifo` or `Cache`, for a new database. `Stored` uses what an existing one was created with, or `Fifo` for a new one. |
+| `retention_` | `Stored` | `Fifo`, `Cache` or `Database`, for a new database. `Stored` uses what an existing one was created with, or `Fifo` for a new one. Opening an existing one with `Database` converts it, if there is space. |
+| `fill_limit_` | 0.8 | For a database, the most of the space which may be in use. With more, more is written for each new value. |
 | `refresh_part_` | 0.25 | For a cache, the oldest part of the data, in which values are written again if read. With more, values which are read less often are also kept, but more is written. |
 | `refresh_limit_` | 1 | For a cache, the most bytes to write again for each byte written otherwise |
-| `write_adds_` | `false` | For a cache, `write()` adds a value instead of replacing others |
+| `write_adds_` | `false` | For a cache or database, `write()` adds a value instead of replacing others |
 | `io_uring_threads_` | 4 | Threads for reading many keys, 0 to use the thread pool instead |
 
 ## Tests

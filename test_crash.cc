@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <random>
 #include <set>
@@ -171,6 +172,7 @@ enum KeyState { UNUSED, MAYBE, DURABLE, MAYBE_REMOVED, GONE };
 struct Shared {
   static const int MAX = 400000;
   std::atomic<int> nkeys;
+  int first;  // number of keys at the start of the round
   std::atomic<uint64_t> total;  // bytes written to the database
   long crashes, checked;
   uint32_t length[MAX];
@@ -211,6 +213,12 @@ struct Config {
   uint64_t size, write_buffer_size;
   int data_per_index, max_value;
 };
+static const Config database_configs[] = {
+    {8 << 20, 128 << 10, 1024, 16 << 10},
+    {24 << 20, 256 << 10, 64, 3 << 10},
+    {12 << 20, 128 << 10, 2048, 120 << 10},
+    {4 << 20, 64 << 10, 1024, 8 << 10},
+};
 static const Config configs[] = {
     {8 << 20, 256 << 10, 1024, 16 << 10},  // log fills, one index part
     {24 << 20, 256 << 10, 64, 3 << 10},    // several index parts
@@ -228,11 +236,13 @@ static const Config configs[] = {
     }                                                  \
   } while (0)
 
-static bool cache = false;  // values which are read may be written again
+static HashDB::Retention retention;
+static bool is_database() { return retention == HashDB::Retention::Database; }
 
 static std::unique_ptr<HashDB> open_db(const Config &c) {
   auto db = HashDB::create();
-  db->retention_ = cache ? HashDB::Retention::Cache : HashDB::Retention::Fifo;
+  db->retention_ = retention;
+  db->fill_limit_ = 0.5;  // as these are small
   db->concurrency_ = 4;
   db->write_buffer_size_ = c.write_buffer_size;
   db->init_data_per_index_ = c.data_per_index;
@@ -378,7 +388,8 @@ static void replace(HashDB *db, int i, Mode mode) {
   for (uint32_t x = 0; x < len; x++) value[x] = v + x;
   memcpy(value.data(), &v, sizeof(v));
   uint64_t position = shared->total += size_to_length(length_to_size(len + 92));
-  if (db->replace(replaced_key(i), value.data(), len, mode)) {
+  if (int res = db->replace(replaced_key(i), value.data(), len, mode)) {
+    CHECK(!is_database() || res != -1, "replace");
     CHECK(!((HDB *)db)->slice_[0]->gen_[0]->io_error_, "io error");
     return;  // no space in the index
   }
@@ -394,9 +405,13 @@ static void replace(HashDB *db, int i, Mode mode) {
   }
 }
 
-static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
+static void work(HashDB *db, const Config &c, uint64_t seed, int ops, int thread, int nthreads) {
   std::mt19937_64 rng(seed);
   std::vector<int> mine;
+  if (is_database())  // which only has space for more if those from before are also removed
+    for (int k = thread; k < shared->first; k += nthreads)
+      if (shared->state[k] == DURABLE) mine.push_back(k);
+  int remove_part = 4;
   for (int n = 0; n < ops; n++) {
     size_t before;
     {
@@ -416,13 +431,15 @@ static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
       check_version(db, i);
       continue;
     }
-    if (mine.size() && rng() % 4 == 0) {
+    if (mine.size() && rng() % remove_part == 0) {
+      remove_part = 4;
       size_t i = rng() % mine.size();
       int k = mine[i];
       mine.erase(mine.begin() + i);
       Hits hits;
       db->read(key_of(k), hits);
       CHECK(hits.size() <= 1, "key %d has %zu values", k, hits.size());
+      CHECK(hits.size() || !is_database(), "key %d lost", k);
       if (hits.empty()) continue;  // overwritten
       CHECK(value_ok(k, hits[0]), "key %d has the wrong value", k);
       {
@@ -450,7 +467,9 @@ static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
         std::lock_guard<std::mutex> lock(done_mutex);
         shared->state[k] = MAYBE;
       }
-      if (db->write(key_of(k), v.data(), len, mode)) {
+      if (int r = db->write(key_of(k), v.data(), len, mode)) {
+        CHECK(!is_database() || r != -1, "write");
+        remove_part = 1;
         CHECK(!((HDB *)db)->slice_[0]->gen_[0]->io_error_, "io error");
         std::lock_guard<std::mutex> lock(done_mutex);
         shared->state[k] = GONE;  // no space in the index
@@ -488,9 +507,10 @@ static void workload(const Config &c, uint64_t seed) {
     header_offset = g->header_offset_;
   }
   slow_read_interval = rng() % 2 ? 0 : 50;
+  shared->first = std::min<int>(shared->nkeys, Shared::MAX);
   std::vector<std::thread> threads;
   int ops = 1 + rng() % 1500, nthreads = 1 + rng() % 4;
-  for (int i = 0; i < nthreads; i++) threads.emplace_back(work, db.get(), c, rng(), ops);
+  for (int i = 0; i < nthreads; i++) threads.emplace_back(work, db.get(), c, rng(), ops, i, nthreads);
   for (auto &t : threads) t.join();
   CHECK(!db->close(), "close");
   now_durable(done.size());
@@ -501,7 +521,12 @@ static void verify(const Config &c, bool clean) {
   auto db = open_db(c);
   Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
   // Padding, which is not counted, is less than the largest value for each pass.
-  uint64_t keep = g->data_size_ - g->data_size_ / 8 - 2 * c.max_value;
+  uint64_t keep = is_database() ? UINT64_MAX : g->data_size_ - g->data_size_ / 8 - 2 * c.max_value;
+  if (is_database()) {
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    uint64_t used = g->used_;
+    CHECK(used == g->count_used(), "%lu are in use", used);
+  }
   // Half of the time read all of the keys at once.
   int n = std::min<int>(shared->nkeys, Shared::MAX);
   std::vector<Hits> all(n);
@@ -568,11 +593,13 @@ static int run(void (*f)(const Config &, uint64_t), const Config &c, uint64_t ar
   return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
 }
 
-static int run_database(const Config &c, uint64_t seed, double seconds, uint64_t sector_size) {
+static int run_database(int config, uint64_t seed, double seconds, uint64_t sector_size) {
   shared = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (shared == MAP_FAILED) return 1;
   std::mt19937_64 rng(seed);
-  cache = rng() % 2;
+  retention = std::array{HashDB::Retention::Fifo, HashDB::Retention::Cache, HashDB::Retention::Database,
+                         HashDB::Retention::Database}[rng() % 4];
+  const Config &c = is_database() ? database_configs[config] : configs[config];
   auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
   int rounds = 0;
   while (std::chrono::steady_clock::now() < end && shared->nkeys < Shared::MAX / 2) {
@@ -594,7 +621,7 @@ static int run_database(const Config &c, uint64_t seed, double seconds, uint64_t
     }
     rounds++;
   }
-  printf("PASS: seed %lu%s: %d rounds, %ld power losses, %d keys, %ld values checked\n", seed, cache ? " cache" : "", rounds, shared->crashes,
+  printf("PASS: seed %lu%s: %d rounds, %ld power losses, %d keys, %ld values checked\n", seed, is_database() ? " database" : retention == HashDB::Retention::Cache ? " cache" : "", rounds, shared->crashes,
          (int)shared->nkeys, shared->checked);
   return 0;
 }
@@ -621,7 +648,7 @@ int main(int argc, char **argv) {
     }
     if (!pid) {
       if (chdir(dir)) _exit(1);
-      int r = run_database(configs[i % 4], seed + i, seconds, i < 4 ? ATOMIC_WRITE_SIZE : 4096);
+      int r = run_database(i % 4, seed + i, seconds, i < 4 ? ATOMIC_WRITE_SIZE : 4096);
       fflush(stdout);
       _exit(r);
     }

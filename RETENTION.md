@@ -1,6 +1,6 @@
 # Keeping data: database and cache modes
 
-Status: steps 1 to 4 are done, database mode is a proposal.
+Status: all of the steps are done. Database mode is experimental until the crash test has run for much longer.
 
 ## Summary
 
@@ -19,7 +19,7 @@ Both need the same thing, which is to move a record safely. The proposal is to b
 | 2 | **Done:** `relocate()`, and `remove()` of a record which has moved | Medium |
 | 3 | **Done:** `replace()`, to write a key without keeping the old value | Small, after step 2 |
 | 4 | **Done:** Cache mode | Small, after step 2 |
-| 5 | Database mode | Large |
+| 5 | **Done:** Database mode | Large |
 
 ## Choosing the mode
 
@@ -153,7 +153,7 @@ So here it finds a little more, for more writes, and 1/4 is better than 1/2 at b
 
 ## Step 5: database mode
 
-A thread for each `Gen` reads the data in front of the write position in order, and moves what is in use. The rest is free.
+A thread for each `Gen` moves what is in use from in front of the write position. The rest is free.
 
 ### How much is written
 
@@ -166,38 +166,53 @@ If a part u of the capacity is in use, and what is not is spread evenly, then fo
 | 80% | 5 |
 | 90% | 10 |
 
+This is the most, as values which are replaced have the time of almost an entire round for that. With values of 4KB which are replaced at random, in 512MB with one thread and one run of each:
+
+| In use | Written for each byte | New values, RAM disk | New values, disk |
+|---|---|---|---|
+| 50%, `Cache` with no refreshes | 1.0 | 548MB/s | 31MB/s |
+| 50% | 1.3 to 1.4 | 514MB/s | 28MB/s |
+| 70% | 1.9 to 2.0 | 337MB/s | 21MB/s |
+| 79% | 2.9 | 193MB/s | 18MB/s |
+
 This is the cost of having a single write position, as values which never change are also copied in each round. Choosing the emptiest parts to clean would be cheaper, but needs a different layout, as positions, phases and recovery all depend on there being one sequence.
 
 ### Order
 
-1. Read a range in front of the write position, and move what is in use.
-2. Sync, so that all of the copies are durable.
-3. Only now may that range be overwritten.
+See `Gen::evacuate_range()`. For each range of 1 to 4 write buffers:
 
-`write_buffer()` already waits if it would overwrite data from after the position in the header on disk. This adds another limit: it may not pass the end of what has been evacuated. A range should be several write buffers, so that there is one sync for many records, and this can be shared with other writes.
+1. Read the range, and move what is in use.
+2. Sync, so that all of the copies are durable. So are all removes and new values, as otherwise after a crash the index could still have an old value which was in this range.
+3. Check that nothing in the index refers to the range.
+4. Only now may it be overwritten.
 
-Records of removes need not be copied. The index on disk has everything before the position in the header, and nothing after that is overwritten.
+Writes check that there is space before they use a buffer. As a last check `write_buffer()` does not write past what has been evacuated, and stops all writes instead.
 
 ### Finding the records
 
-Each record has its length, so these can be followed from a known start. That start is kept in the header. After a crash it may be out of date, and then the next record is found by trying each 512 bytes for one with a valid position and hash. It does not matter if this finds something which is not a record, as only what is in the index is moved.
+These are found from the index, not by following the records on disk as was first proposed. The index is read for each 1/16 of the data, which gives the positions in use. That is little work, as the index is much smaller than the data. It does not matter what else is in the data, such as part of a write which was lost, and nothing needs to be kept in the header.
 
-A record which is in use but can not be read, or has a bad hash, must not be dropped silently. The error should be reported, and writes stop, as they do now for a failed write. Continuing could be an option.
+A record which is in use but can not be read, or has a bad hash, is not dropped. An error is printed, and `write()` returns -1 once the space in front of it has been used. `remove()` still works, and once that value is removed writes continue.
 
 ### Running out of space
 
-- **A limit** on what is in use, by default 80%. Past this `write()` returns an error. `remove()` is still allowed, as this is how to make space.
-- **A reserve** of a few ranges which only evacuation and `remove()` may use. Moving a range needs space before it frees any.
-- **Different errors.** `write()` returns -1 for everything now, but a full database must be distinguishable from a failed disk.
-- **Slices.** Writes go to each slice in turn. If one is full then the others should be tried.
+- **A limit** on what is in use, `fill_limit_`, by default 80%. Past this `write()` returns `ERROR_FULL`. `remove()` is still allowed, as is replacing a value with one which is not larger.
+- **A reserve** which only evacuation may use, as moving a range needs space before it frees any.
+- **The index** can also be full, for some of the keys. That does not go away by itself, so `init_data_per_index_` matters more than for a cache. The error is `ERROR_INDEX_FULL`.
+- **Slices.** If one is full then the others are tried, other than when replacing a value as that stays in the same slice.
+- **A minimum size.** With the default settings it is about 60MB for each slice. `open()` returns an error if it is too small.
 
-This needs the number of bytes in use. Writes add to it and removes subtract. It is saved in the header, and after a crash is counted from the index. A record with several keys must only be counted once, for which one bit for each 512 bytes is enough: 256MB for 1TB, freed after opening.
-
-A full index already makes `write()` fail. In this mode that no longer goes away by itself, so `init_data_per_index_` matters more.
+The number of bytes in use is counted when opening, from the index, and then kept up to date. A record with several keys is only counted once.
 
 ### Waiting
 
-When evacuation does not keep up, writes wait for it. To avoid long stops it should start early and keep a distance in front, and its share should follow how much is in use.
+When evacuation does not keep up, writes wait for it. It keeps some space free in front, and does nothing if there are no writes.
+
+### Converting
+
+Opening a `Fifo` or `Cache` with `Retention::Database` changes it, and keeps the values. This is refused if more than the limit is in use, or if it was in use during a crash and has not been overwritten since, as some of the values may be damaged. All slices are checked before any is changed. It can not be changed back, other than with `reinitialize()`.
+
+A database has major version 2 in the header, so that earlier code does not open it and overwrite values. The version of the others is still 1.
 
 ## Testing
 
@@ -211,8 +226,3 @@ When evacuation does not keep up, writes wait for it. To avoid long stops it sho
 - **Database mode makes a promise which the code does not make now.** Any mistake loses data which the user was told is safe. It should be called experimental until the crash test has run for a long time.
 - **`remove()` compares values**, which depends on the caller not changing them.
 - **Cache mode makes reads write.** The limit bounds it, but the time for some reads will be longer.
-
-## Questions
-
-1. Is 80% the right limit for a database? It costs up to 5 bytes for each one written.
-2. Should it be possible to change a cache into a database? Nothing is lost by doing so if it is below the limit. The other direction should not be allowed.

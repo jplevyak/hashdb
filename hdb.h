@@ -19,10 +19,13 @@ class HDB : public HashDB {
   std::condition_variable sync_condition_;
   int exiting_{0};
   bool cache_{false};            // Retention::Cache
+  bool database_{false};         // Retention::Database
   bool finish_clearing_{false};  // on open, see Header::clearing_
   std::mutex reinitialize_mutex_;
   std::mutex replace_mutex_[64];  // for keys with the same number modulo 64, see replace_value()
 
+  void stop_evacuating();
+  int convert_to_database();
   int foreach_slice(void *(*pfn)(Doer *));
   void free_slices();
 

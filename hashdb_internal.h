@@ -20,6 +20,7 @@
 #define BAD_DATA ((void *)(uintptr_t)-1)
 #define HDB_MAJOR_VERSION 1  // on-disk format, bump on incompatible changes
 #define HDB_MINOR_VERSION 1
+#define HDB_DATABASE_VERSION 2  // for Retention::Database, as earlier code would overwrite what is in use
 // ATOMIC_WRITE_SIZE is the max atomic write size (conservatively for different hardware types) and the unit of
 // allocation.  I/O is in units of Slice::block_size_, which may be larger.
 #define ATOMIC_WRITE_SIZE 512
@@ -143,8 +144,13 @@ struct Header {
 };
 #define RETENTION_FIFO 0
 #define RETENTION_CACHE 1
+#define RETENTION_DATABASE 2
 #define CLEARING_PREPARED 1
 #define CLEARING_COMMITTED 2
+
+static inline uint32_t version_for(uint32_t retention) {
+  return retention == RETENTION_DATABASE ? HDB_DATABASE_VERSION : HDB_MAJOR_VERSION;
+}
 
 struct Index {
   uint64_t offset_ : 32;  // ATOMIC_WRITE_SIZE * 2^32

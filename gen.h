@@ -7,6 +7,7 @@
 #include <bit>
 #include <mutex>
 #include <condition_variable>
+#include <thread>
 #include <limits>
 
 class WriteBuffer {
@@ -99,6 +100,16 @@ struct FoundValue {
   Index index;
   bool same_key;  // otherwise only the tag is the same
   bool in_buffer;
+};
+
+// Who is using space in a write buffer, see Gen::get_buffer().
+enum class Use { Write, Remove, Evacuate };
+
+// A record in use, from the index.
+struct Listed {
+  uint64_t position;  // as Gen::submitted_
+  uint32_t size;
+  int sector;  // of the index
 };
 
 #define SECTOR_CHANGE (1ull << 32)
@@ -208,6 +219,28 @@ class Gen {
   std::atomic<uint64_t> refreshed_{0};      // records
   std::atomic<uint64_t> refreshing_{0};     // bytes waiting in the thread pool
 
+  // For Retention::Database.  A thread moves the records in use from in front of the write position, which may not pass
+  // evacuated_.  See evacuate_range().
+  bool database_{false};
+  std::atomic<uint64_t> evacuated_{0};  // as submitted_, changed with the lock
+  uint64_t evacuate_bytes_{0};          // at a time
+  uint64_t reserve_{0};                 // space which only evacuation may use, as it needs some to make more
+  uint64_t evacuate_ahead_{0};          // space to keep in front of the write position, including the reserve
+  uint64_t used_limit_{0};
+  // Bytes of the records in the index, and of those in the write buffers which are not moves.  For the records which are
+  // used for several keys the number of these, by offset and phase.
+  uint64_t used_{0}, pending_used_{0};
+  std::unordered_map<uint64_t, uint32_t> used_keys_;
+  std::vector<Listed> listed_;  // those in use up to listed_end_, in order, as of when listed
+  size_t next_listed_{0};
+  uint64_t listed_end_{0};
+  uint64_t evacuate_epoch_{0};  // changes with reinit()
+  uint64_t failed_position_{0};
+  bool evacuate_stuck_{false}, stop_evacuating_{false};
+  std::condition_variable evacuate_condition_;
+  std::thread evacuate_thread_;
+  std::atomic<uint64_t> evacuated_bytes_{0};  // moved
+
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
   HDB *hdb();
@@ -279,7 +312,22 @@ class Gen {
   // copy is complete, and after a crash exactly one of them is.  Returns 0 on success, 1 if there is nothing to do as
   // it is not in use or is about to be overwritten, and -1 on an error.  As for writes this is in two parts.
   int relocate(const DataRead &r);
-  int reserve_move(const DataRead &from, Reservation *r);  // needs the lock
+  // The rest is for Retention::Database.
+  int init_database();
+  int convert_to_database();
+  void start_evacuating();
+  void stop_evacuating();
+  void evacuate_main();
+  int evacuate_range();
+  void move_listed(const std::vector<Listed> &batch);
+  template <typename F>
+  void foreach_entry(int sector, F &&f);
+  void list_records(uint64_t begin, uint64_t end, std::vector<Listed> &listed);
+  uint64_t count_used();
+  void release_used(const Index &i);
+  void add_used(const Data *d, uint32_t nkeys);
+  uint64_t space();
+  int reserve_move(const DataRead &from, Reservation *r, Use use = Use::Remove);  // needs the lock
   void complete_move(const DataRead &from, const Reservation &r);
   bool in_use(uint64_t key, const Index &i);
   Data *find_moved(const Data *d);
@@ -329,7 +377,8 @@ class Gen {
   void begin_read(uint64_t key, std::vector<DataRead> &reads);
   bool might_exist(uint64_t key);
   Data *end_read(DataRead &r, bool ok);
-  WriteBuffer *get_buffer(uint64_t log_bytes, uint64_t data_len);
+  // Returns null on an error, and the result for the caller.  "replaced" is what will no longer be in use.
+  WriteBuffer *get_buffer(uint64_t log_bytes, uint64_t data_len, Use use, int *error, uint64_t replaced = 0);
 
   IndexShard &sector_shard(int s) { return shard_[s % INDEX_LOCKS]; }
   IndexShard &key_shard(uint64_t key) { return sector_shard(key_to_sector(key)); }
@@ -340,7 +389,7 @@ class Gen {
   // which have it: clean_unlocked_sector(), clean_index_part(), check_index_space() and commit_*().
   int find_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   int insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
-  void delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
+  bool delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset);
   void set_index(int e, Index i) {
     assert(sector_state_[element_to_sector(e)].load(std::memory_order_relaxed) & SECTOR_CHANGE);
     std::atomic_ref<uint64_t>(((uint64_t *)raw_index_)[e]).store(std::bit_cast<uint64_t>(i), std::memory_order_release);

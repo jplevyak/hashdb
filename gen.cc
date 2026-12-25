@@ -200,7 +200,7 @@ int Gen::init_header(bool keep_layout) {
   uint32_t data_per_index = hdb()->init_data_per_index_;
   uint32_t retention = keep_layout ? header_->retention_ : RETENTION_FIFO;
   if (hdb()->retention_ != HashDB::Retention::Stored)
-    retention = hdb()->retention_ == HashDB::Retention::Cache ? RETENTION_CACHE : RETENTION_FIFO;
+    retention = (int)hdb()->retention_ - (int)HashDB::Retention::Fifo;
   if (keep_layout) {  // and never go back to earlier serials
     data_per_index = header_->data_per_index_;
     serial = std::max<uint64_t>(serial, header_->write_serial_ + RECOVERY_SERIAL_SKIP);
@@ -209,7 +209,7 @@ int Gen::init_header(bool keep_layout) {
   // setup header
   alloc_header();
   header_->magic_ = HDB_MAGIC;
-  header_->major_version_ = HDB_MAJOR_VERSION;
+  header_->major_version_ = version_for(retention);
   header_->minor_version_ = HDB_MINOR_VERSION;
   header_->write_position_ = 0;
   header_->index_serial_ = (int32_t)time(NULL);
@@ -317,6 +317,8 @@ void Gen::alloc_index() {
 }
 
 void Gen::init_index() {
+  used_ = pending_used_ = 0;
+  used_keys_.clear();
   if (!opened_) {  // otherwise it may be in use, and is the same size
     alloc_index();
     memset(raw_index_, 0, index_size_);
@@ -374,7 +376,7 @@ int Gen::set_clearing(uint32_t clearing) {
   begin_index_sync();  // nothing else writes the header
   Header *h = (Header *)new_aligned(SAFE_BLOCK_SIZE);
   int r = read_disk_header(h);
-  if (!r && h->magic_ == HDB_MAGIC && h->major_version_ == HDB_MAJOR_VERSION) {
+  if (!r && h->magic_ == HDB_MAGIC && h->major_version_ == version_for(h->retention_)) {
     h->clearing_ = clearing;
     if (pwrite(slice_->fd_, h, SAFE_BLOCK_SIZE, header_offset_) != (ssize_t)SAFE_BLOCK_SIZE || datasync()) {
       hdb()->err("unable to save header for gen %d '%s'", igen_, slice_->pathname_);
@@ -408,6 +410,9 @@ int Gen::reinit() {
   // Skip at least one entire pass, as reads in progress are of data which is gone.  Only after the index was cleared,
   // as the old entries would seem to be for the pass which was skipped.
   init_committed((submitted_ / data_size_ + 3) & ~1ull);
+  evacuated_ = submitted_.load();
+  evacuate_epoch_++;
+  evacuate_condition_.notify_all();
   for (auto &b : wbuf_) wait_for_readers(b);
   reset_buffers();
   int r = checkpoint();
@@ -588,7 +593,7 @@ int Gen::open() {
     hdb()->err("unable to read header for gen %d '%s'", igen_, slice_->pathname_);
     goto Lerror;
   }
-  if (header_->magic_ != HDB_MAGIC || header_->major_version_ != HDB_MAJOR_VERSION) {
+  if (header_->magic_ != HDB_MAGIC || header_->major_version_ != version_for(header_->retention_)) {
     if (slice_->hdb_->reinit_on_open_error_ || header_->magic_ == 0) {
       if (_init()) goto Lerror;
     } else {
@@ -611,10 +616,11 @@ int Gen::open() {
       if (_init(true)) goto Lerror;
     } else {
       header_->clearing_ = 0;  // it was interrupted before anything was cleared
-      const HashDB::Retention stored =
-          header_->retention_ == RETENTION_CACHE ? HashDB::Retention::Cache : HashDB::Retention::Fifo;
-      if (header_->retention_ > RETENTION_CACHE ||
-          (hdb()->retention_ != HashDB::Retention::Stored && hdb()->retention_ != stored)) {
+      const auto stored = (HashDB::Retention)(header_->retention_ + (int)HashDB::Retention::Fifo);
+      // If it is to be a database then that is done once all of them are open, see HDB::convert_to_database().
+      const bool ok = hdb()->retention_ == HashDB::Retention::Stored || hdb()->retention_ == stored ||
+                      (hdb()->retention_ == HashDB::Retention::Database && !hdb()->read_only_);
+      if (header_->retention_ > RETENTION_DATABASE || !ok) {
         hdb()->err("created with another retention (%u) than was requested for gen %d '%s'", header_->retention_, igen_,
                    slice_->pathname_);
         goto Lerror;
@@ -622,12 +628,12 @@ int Gen::open() {
       if (load_index()) goto Lerror;
     }
   }
-  if (header_->retention_ == RETENTION_CACHE) {
+  if (header_->retention_ != RETENTION_FIFO || hdb()->retention_ == HashDB::Retention::Database) {
     if (hdb()->chain_collisions_) {
-      hdb()->err("chain_collisions_ can not be used with a cache, gen %d '%s'", igen_, slice_->pathname_);
+      hdb()->err("chain_collisions_ can only be used with Retention::Fifo, gen %d '%s'", igen_, slice_->pathname_);
       goto Lerror;
     }
-    if (!hdb()->read_only_) refresh_age_ = data_size_ * (1 - std::clamp(hdb()->refresh_part_, 0.0, 1.0));
+    if (header_->retention_ == RETENTION_CACHE && !hdb()->read_only_) refresh_age_ = data_size_ * (1 - std::clamp(hdb()->refresh_part_, 0.0, 1.0));
   }
   for (auto &b : lbuf_) {
     b.start_ = (uint8_t *)new_aligned(log_buffer_size_);
@@ -659,6 +665,7 @@ int Gen::open() {
   init_committed();
   // 2 includes what is written in this pass, 1 only the previous one.
   verified_from_pass_ = committed_pass_ + header_->unverified_ - 1;
+  if (header_->retention_ == RETENTION_DATABASE && !hdb()->read_only_ && init_database()) goto Lerror;
   if (checkpoint()) goto Lerror;
   opened_ = true;
   mutex_.unlock();
@@ -716,9 +723,11 @@ int Gen::sync_upto(uint64_t serial, int wait_msec) {
   return io_error_ ? -1 : 0;
 }
 
-WriteBuffer *Gen::get_buffer(uint64_t log_bytes, uint64_t l) {
+WriteBuffer *Gen::get_buffer(uint64_t log_bytes, uint64_t l, Use use, int *error, uint64_t replaced) {
+  *error = -1;
   if (l > hdb()->write_buffer_size_) return 0;
   if (sizeof(LogHeader) + log_bytes >= log_buffer_size_) return 0;  // too many keys
+  bool committed = false;
 Lagain:
   reserve_log_space(log_bytes);
   WriteBuffer *b = &wbuf_[cur_write_];
@@ -726,7 +735,31 @@ Lagain:
     wait_for_write_to_complete(b);
     goto Lagain;
   }
-  int force_wrap = b->offset_ + (b->cur_ - b->start_) + l > data_offset_ + data_size_;
+  uint64_t end = b->offset_ + (b->cur_ - b->start_);
+  int force_wrap = end + l > data_offset_ + data_size_;
+  if (database_) {
+    if (io_error_) return 0;
+    if (use == Use::Write && used_ + pending_used_ + l > used_limit_ + replaced) {
+      if (committed) {
+        *error = HashDB::ERROR_FULL;
+        return 0;
+      }
+      commit_upto(header_->write_serial_);  // which may include removes
+      committed = true;
+      goto Lagain;
+    }
+    uint64_t need = l + block_size() + (force_wrap ? data_offset_ + data_size_ - end : 0);
+    // To make space one which can not be read may need to be removed.  Moving the others in the same range has already used
+    // some of the reserve, and once this is done that range is free.
+    if (use != Use::Evacuate)
+      need += reserve_ - (use == Use::Remove && evacuate_stuck_ ? evacuate_bytes_ + hdb()->write_buffer_size_ : 0);
+    if (space() < need) {
+      if (use == Use::Evacuate || evacuate_stuck_ || stop_evacuating_) return 0;
+      evacuate_condition_.notify_all();
+      wait();
+      goto Lagain;
+    }
+  }
   if (b->cur_ + l > b->end_ || force_wrap) {
     write_buffer(force_wrap);
     goto Lagain;
@@ -965,13 +998,14 @@ static void *do_write_buffer(WriteBuffer *b) {
   pthread_mutex_lock(&g->mutex_);  // for halgrind
 #endif
   // producer-consumer, no races
-  ssize_t r = b->gen_->pwrite(g->slice_->fd_, b->start_, b->cur_ - b->start_, b->offset_);
+  const bool allowed = !g->database_ || b->end_total_ <= g->evacuated_;
+  ssize_t r = allowed ? g->pwrite(g->slice_->fd_, b->start_, b->cur_ - b->start_, b->offset_) : -1;
   int write_errno = errno;
   bool ok = r == b->cur_ - b->start_;
 #ifdef HELGRIND
   pthread_mutex_unlock(&g->mutex_);  // for halgrind
 #endif
-  if (b->pad_position_ && write_padding(b)) g->io_error_ = true;
+  if (allowed && b->pad_position_ && write_padding(b)) g->io_error_ = true;
   g->mutex_.lock();
   if (!ok) {
     g->io_error_ = true;
@@ -1029,9 +1063,14 @@ void Gen::write_buffer(int force_wrap) {
   } else
     header_->write_position_ = new_write_position;
   assert(total % data_size_ == header_->write_position_ % data_size_);
+  if (database_ && total > evacuated_ && !io_error_) {  // not possible, see get_buffer()
+    hdb()->err("would overwrite data which is in use, slice %d generation %d", slice_->islice_, igen_);
+    io_error_ = true;
+  }
   w.end_total_ = total;
   // Before it is written, so that a read which gets any of the new data finds that this has passed it.
   submitted_ = total;
+  if (database_ && space() < evacuate_ahead_) evacuate_condition_.notify_all();
   std::atomic_thread_fence(std::memory_order_seq_cst);
   w.committed_write_position_ = header_->write_position_;
   w.committed_write_serial_ = header_->write_serial_;
@@ -1192,7 +1231,10 @@ void Gen::set_element(int e, uint64_t key, bool phase, uint32_t size, uint32_t o
 void Gen::clean_sector(int s) {
   for (int b = sector_to_bucket(s); b < sector_to_bucket(s) + BUCKETS_PER_SECTOR; b++) {
     // Deleting one may move another there from the overflow list, which must also be checked.
-    foreach_contiguous_element(this, e, b, tmp) while (verify_offset(this, index(e))) delete_bucket_element(e, b);
+    foreach_contiguous_element(this, e, b, tmp) while (verify_offset(this, index(e))) {
+      if (database_ && opened_) hdb()->err("data in use was overwritten, slice %d generation %d", slice_->islice_, igen_);
+      delete_bucket_element(e, b);
+    }
   Lagain:
     int l = -1;
     foreach_overflow_element(this, e, b, p) {
@@ -1202,6 +1244,7 @@ void Gen::clean_sector(int s) {
       }
       if (l == -1) l = e;
       if (verify_offset(this, index(e))) {
+        if (database_ && opened_) hdb()->err("data in use was overwritten, slice %d generation %d", slice_->islice_, igen_);
         if ((e = delete_overflow_element(e, p, b)) < 0) break;
         goto Lagain;
       }
@@ -1258,12 +1301,35 @@ int Gen::check_data(Data *d, uint64_t o, uint64_t l, uint32_t offset, int recove
   return 0;
 }
 
+// For Gen::used_keys_.
+static uint64_t used_key(const Index &i) { return (uint64_t)i.phase_ << 32 | i.offset_; }
+
+// An entry for the record is no longer in the index.
+void Gen::release_used(const Index &i) {
+  auto k = used_keys_.find(used_key(i));
+  if (k == used_keys_.end())
+    used_ -= size_to_length(i.size_);
+  else if (--k->second == 1)
+    used_keys_.erase(k);
+}
+
+void Gen::add_used(const Data *d, uint32_t nkeys) {
+  used_ += size_to_length(d->size_);
+  if (nkeys > 1) used_keys_[used_key(Index(d->offset_, 0, d->size_, 0, d->phase_))] = nkeys;
+}
+
 // A write for which the function for the value failed: the record was changed to one which removes itself, see complete().
 static bool is_cancelled(Data *d, const Index &removed) {
   return removed.offset_ == d->offset_ && removed.phase_ == d->phase_;
 }
 
 void Gen::commit_data(Data *d, int recovery) {
+  uint32_t inserted = 0;
+  bool cancelled = false;
+  auto remove = [&](uint64_t key, const Index &i) {
+    if (delete_key(key, i.phase_, i.size_, i.offset_) && database_ && !recovery) release_used(i);
+  };
+  auto insert = [&](uint64_t key) { inserted += !insert_key(key, d->phase_, d->size_, d->offset_); };
   for (uint32_t i = 0; i < d->nkeys_; i++) {
     // Move it from the lookaside to the index at once, so that a reader does not miss it.
     SectorWriter w(this, key_to_sector(d->chain_[i].key_));
@@ -1272,9 +1338,10 @@ void Gen::commit_data(Data *d, int recovery) {
       memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));  // may be unaligned
       if (is_cancelled(d, index)) {
         index.next_ = 0;
+        cancelled = true;
         if (!recovery) delete_lookaside(d->chain_[i].key_, &index);
       } else if (recovery || delete_lookaside(d->chain_[i].key_, &index))
-        delete_key(d->chain_[i].key_, index.phase_, index.size_, index.offset_);
+        remove(d->chain_[i].key_, index);
     } else if (d->replaces_ && d->chain_[i].next_.size_) {
       const uint64_t key = d->chain_[i].key_;
       const Index old = d->chain_[i].next_;
@@ -1284,12 +1351,14 @@ void Gen::commit_data(Data *d, int recovery) {
       if (!recovery) delete_lookaside(key, &removed);
       int e = find_key(key, old.phase_, old.size_, old.offset_);
       if (!used || find_key(key, d->phase_, d->size_, d->offset_) >= 0)
-        delete_key(key, old.phase_, old.size_, old.offset_);
+        remove(key, old);
       else if (e >= 0) {  // use the same entry, as there may be no other
         set_element(e, key, d->phase_, d->size_, d->offset_);
+        if (database_ && !recovery) release_used(old);
+        inserted++;
         dirty_sector(key_to_sector(key));
       } else
-        insert_key(key, d->phase_, d->size_, d->offset_);
+        insert(key);
       replaced_serial_ = d->write_serial_ + 1;
     } else {
       Index index(d->offset_, KEY2TAG(d->chain_[i].key_), d->size_, 0, d->phase_);
@@ -1301,10 +1370,13 @@ void Gen::commit_data(Data *d, int recovery) {
             replaced_serial_ = d->write_serial_ + 1;
           }
         if (find_key(d->chain_[i].key_, d->phase_, d->size_, d->offset_) < 0)
-          insert_key(d->chain_[i].key_, d->phase_, d->size_, d->offset_);
+          insert(d->chain_[i].key_);
       }
     }
   }
+  if (!database_ || recovery || !d->nkeys_) return;
+  if (!d->moved_ && (!d->remove_ || cancelled)) pending_used_ -= size_to_length(d->size_);
+  if (inserted) add_used(d, inserted);
 }
 
 void Gen::commit_log_entry(LogEntry *e) {
@@ -1339,6 +1411,7 @@ void Gen::discard_buffer(uint8_t *start, uint8_t *end) {
     Index index(d->offset_, 0, d->size_, 0, d->phase_);
     if (d->remove_) memcpy((void *)&index, DATA_TO_PTR(d), sizeof(index));
     if (d->remove_ && is_cancelled(d, index)) index.next_ = 0;
+    if (database_ && d->nkeys_ && !d->moved_ && !index.next_) pending_used_ -= size_to_length(d->size_);
     for (uint32_t i = 0; i < d->nkeys_; i++) {
       SectorWriter w(this, key_to_sector(d->chain_[i].key_));
       delete_lookaside(d->chain_[i].key_, &index);
@@ -1415,7 +1488,7 @@ int Gen::insert_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset
   return 0;
 }
 
-void Gen::delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) {
+bool Gen::delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offset) {
   debug_log_it(key, 0, DEBUG_LOG_DEL_KEY);
   int b = ((uint32_t)key) % buckets_;
   int s = bucket_to_sector(b);
@@ -1439,10 +1512,10 @@ void Gen::delete_key(uint64_t key, uint32_t phase, uint32_t size, uint32_t offse
       goto Ldeleted;
     }
   }
-  return;
+  return false;
 Ldeleted:
   dirty_sector(s);
-  return;
+  return true;
 }
 
 void Gen::delete_collision(uint64_t key) {
@@ -1628,13 +1701,16 @@ int Gen::reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r) {
   if (io_error_ || hdb()->read_only_) return -1;
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(std::max<uint64_t>(value_len, sizeof(Index)) + hsize);  // see cancel()
-  WriteBuffer *b = get_buffer(log_entry_size(nkeys), size_to_length(size));
+  // It must also be possible to move it, see reserve_move().
+  int error;
+  WriteBuffer *b = get_buffer((database_ ? 2 : 1) * log_entry_size(nkeys), size_to_length(size), Use::Write, &error);
   debug_log_it(*key, 0, DEBUG_LOG_WRITE);
-  if (!b) return -1;
+  if (!b) return error;
   if (io_error_) return -1;  // may have failed while waiting for the buffer
-  if (check_index_space(key, nkeys)) return -1;
+  if (check_index_space(key, nkeys)) return database_ ? HashDB::ERROR_INDEX_FULL : -1;
   Data *d = add_record(this, b, key, nkeys, size);
   count_written(size_to_length(size));
+  pending_used_ += size_to_length(size);
   if (hdb()->chain_collisions_) chain_keys_for_write(d);
   Index index(d->offset_, 0, d->size_, 0, d->phase_);
   insert_log(key, nkeys, &index);
@@ -1760,7 +1836,8 @@ int Gen::reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r, bool
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(hsize + sizeof(Index));
   uint64_t l = size_to_length(size);
-  WriteBuffer *b = get_buffer(log_entry_size(nkeys), l);
+  int error;
+  WriteBuffer *b = get_buffer(log_entry_size(nkeys), l, Use::Remove, &error);
   if (!b || io_error_) return -1;
   if (check && std::none_of(key, key + nkeys, [&](uint64_t k) { return in_use(k, *i); })) return 1;
   Data *d = add_record(this, b, key, nkeys, size);
@@ -1786,15 +1863,19 @@ bool Gen::in_use(uint64_t key, const Index &i) {
   return written || find_key(key, i.phase_, i.size_, i.offset_) >= 0;
 }
 
-int Gen::reserve_move(const DataRead &from, Reservation *r) {
+int Gen::reserve_move(const DataRead &from, Reservation *r, Use use) {
   const Data *d = (const Data *)from.buf;
   if (io_error_ || hdb()->read_only_ || hdb()->chain_collisions_) return -1;
-  WriteBuffer *b = get_buffer(2 * log_entry_size(d->nkeys_), size_to_length(d->size_));
+  int error;
+  WriteBuffer *b = get_buffer(2 * log_entry_size(d->nkeys_), size_to_length(d->size_), use, &error);
   if (!b || io_error_) return -1;
   // The lock is not released from here on.  The old record is used until the copy is complete, so it must not be
   // overwritten by the end of this buffer or the next, which may be submitted before then.  Each may be followed by
   // almost as much padding.  This is also not so if the database was reinitialized since the read.
-  if (submitted_ + 2 * WRITE_BUFFERS * hdb()->write_buffer_size_ > from.position + data_size_) return 1;
+  // A database never overwrites one which is in use.
+  if (database_ ? evacuated_ > from.position + data_size_
+                : submitted_ + 2 * WRITE_BUFFERS * hdb()->write_buffer_size_ > from.position + data_size_)
+    return 1;
   if (from.position + size_to_length(d->size_) > committed_) return 1;
   std::vector<uint64_t> keys;
   std::unordered_set<uint64_t> seen;
@@ -1914,6 +1995,227 @@ void Gen::refresh_old(const DataRead &r, uint64_t key) {
     delete job;
     refreshing_ -= l;
   }
+}
+
+// --- Retention::Database
+
+// The space which can be written before what has not been evacuated.
+uint64_t Gen::space() {
+  const WriteBuffer &w = wbuf_[cur_write_];
+  const uint64_t end = submitted_ + (w.writing_ ? 0 : w.cur_ - w.start_);
+  return evacuated_ > end ? evacuated_ - end : 0;
+}
+
+// With the lock, or before it is in use.  Nothing has been evacuated yet, though what is not in use is soon found.
+int Gen::init_database() {
+  const uint64_t w = hdb()->write_buffer_size_;
+  const double limit = std::clamp(hdb()->fill_limit_, 0.0, 0.9);
+  evacuate_bytes_ = std::clamp(ROUND_DOWN_SAFE_BLOCK_SIZE(data_size_ / 64), w, 4 * w);
+  // Each write to disk is filled to an entire block, so moving records which are all in use needs more space than these
+  // had.  Also for: a record over the end of the range, one which does not fit before the end of the data area, both for
+  // evacuation and the last write before it, and the buffer.
+  reserve_ = evacuate_bytes_ + 4 * w + 2 * block_size() * (data_size_ / w);
+  evacuate_ahead_ = reserve_ + evacuate_bytes_ + 2 * w;
+  used_limit_ = data_size_ * limit;
+  // Otherwise it would move records for ever, and not find enough space.
+  if (evacuate_ahead_ + evacuate_bytes_ > (data_size_ - used_limit_) * 3 / 4) {
+    hdb()->err("too small for a database, use a larger size, smaller write_buffer_size_ or lower fill_limit_, gen %d '%s'",
+               igen_, slice_->pathname_);
+    return -1;
+  }
+  used_ = count_used();
+  evacuated_ = submitted_.load();
+  listed_.clear();
+  next_listed_ = 0;
+  listed_end_ = 0;
+  evacuate_stuck_ = stop_evacuating_ = false;
+  database_ = true;
+  return 0;
+}
+
+// Once all of them are open.
+int Gen::convert_to_database() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (header_->retention_ == RETENTION_DATABASE) return 0;
+  if (!database_) {  // first check that all can be
+    if (header_->unverified_) {
+      hdb()->err("some data may have been lost in a crash, this can be a database after it is overwritten, gen %d '%s'",
+                 igen_, slice_->pathname_);
+      return -1;
+    }
+    if (init_database()) return -1;
+    if (used_ <= used_limit_) return 0;
+    hdb()->err("too much is in use for a database, %llu of %llu bytes, gen %d '%s'", (unsigned long long)used_,
+               (unsigned long long)data_size_, igen_, slice_->pathname_);
+    return -1;
+  }
+  refresh_age_ = std::numeric_limits<uint64_t>::max();
+  header_->retention_ = RETENTION_DATABASE;
+  header_->major_version_ = HDB_DATABASE_VERSION;
+  return checkpoint();
+}
+
+// The entries of a sector.  Needs its mutex or the lock.
+template <typename F>
+void Gen::foreach_entry(int s, F &&f) {
+  for (int b = sector_to_bucket(s); b < sector_to_bucket(s) + BUCKETS_PER_SECTOR; b++) {
+    foreach_contiguous_element(this, e, b, tmp) if (index(e)->size_) f(*index(e));
+    foreach_overflow_element(this, e, b, tmp) if (index(e)->size_) f(*index(e));
+  }
+}
+
+// The records in the index which start at these positions, which are in the same pass, in order.  Without the lock.
+void Gen::list_records(uint64_t begin, uint64_t end, std::vector<Listed> &listed) {
+  const uint64_t pass = begin / data_size_, first = begin - pass * data_size_, last = end - pass * data_size_;
+  listed.clear();
+  for (int s = 0; s < sectors(); s++) {
+    std::lock_guard<std::mutex> lock(sector_shard(s).mutex);
+    foreach_entry(s, [&](const Index &i) {
+      const uint64_t o = (uint64_t)i.offset_ * ATOMIC_WRITE_SIZE;
+      if (i.phase_ == (pass & 1) && o >= first && o < last) listed.push_back({pass * data_size_ + o, (uint32_t)i.size_, s});
+    });
+  }
+  std::sort(listed.begin(), listed.end(), [](auto &a, auto &b) { return a.position < b.position; });
+}
+
+// With the lock, so that the entries do not change, though this takes the mutexes of the sectors.
+uint64_t Gen::count_used() {
+  const uint64_t part = ROUND_TO(data_size_ / 16, SAFE_BLOCK_SIZE);  // to use less memory
+  uint64_t used = 0;
+  std::vector<Listed> l;
+  used_keys_.clear();
+  for (int phase = 0; phase < 2; phase++)
+    for (uint64_t begin = 0; begin < data_size_; begin += part) {
+      list_records(phase * data_size_ + begin, phase * data_size_ + std::min(begin + part, data_size_), l);
+      for (size_t i = 0, j; i < l.size(); i = j) {
+        for (j = i; j < l.size() && l[j].position == l[i].position;) j++;
+        used += size_to_length(l[i].size);
+        const uint64_t offset = (l[i].position - phase * data_size_) / ATOMIC_WRITE_SIZE;
+        if (j - i > 1) used_keys_[used_key(Index(offset, 0, 0, 0, phase))] = j - i;
+      }
+    }
+  return used;
+}
+
+void Gen::start_evacuating() {
+  if (database_) evacuate_thread_ = std::thread(&Gen::evacuate_main, this);
+}
+
+void Gen::stop_evacuating() {
+  if (!evacuate_thread_.joinable()) return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_evacuating_ = true;
+    evacuate_condition_.notify_all();
+    write_condition_.notify_all();
+  }
+  evacuate_thread_.join();
+}
+
+void Gen::evacuate_main() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!stop_evacuating_) {
+    if (io_error_ || space() >= evacuate_ahead_) {
+      evacuate_condition_.wait(lock);
+      continue;
+    }
+    evacuate_stuck_ = evacuate_range() != 0;
+    if (!evacuate_stuck_) continue;
+    write_condition_.notify_all();  // those waiting for space return an error
+    evacuate_condition_.wait_for(lock, std::chrono::milliseconds(100));  // it may be removed
+  }
+}
+
+// Copy the records to the current position.  Without the lock.  Any which are not are found by evacuate_range().
+void Gen::move_listed(const std::vector<Listed> &batch) {
+  const uint64_t pass = batch[0].position / data_size_ * data_size_;
+  const uint64_t start = ROUND_DOWN(batch[0].position - pass, block_size());
+  uint64_t end = 0;
+  for (auto &l : batch) end = std::max(end, l.position - pass + size_to_length(l.size));
+  const uint64_t bytes = ROUND_TO(end, block_size()) - start;
+  std::unique_ptr<void, void (*)(void *)> buf(new_aligned(bytes), delete_aligned);
+  if (pread(slice_->fd_, buf.get(), bytes, data_offset_ + start) != (ssize_t)bytes) return;
+  uint64_t last = 0;
+  for (auto &l : batch) {
+    if (l.position == last) continue;  // for several keys
+    last = l.position;
+    const uint64_t o = l.position - pass, len = size_to_length(l.size);
+    Data *d = (Data *)((char *)buf.get() + (o - start));
+    if (d->magic_ != DATA_MAGIC || d->size_ != l.size || d->offset_ != o / ATOMIC_WRITE_SIZE || !d->nkeys_ ||
+        offsetof(Data, chain_) + d->nkeys_ * sizeof(KeyChain) + sizeof(DataFooter) + d->length_ > len ||
+        !verify_data_hash(d))
+      continue;
+    DataRead from;
+    from.index = Index(d->offset_, 0, l.size, 0, (l.position / data_size_) & 1);
+    from.buf = d;
+    from.position = l.position;
+    Reservation r;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (reserve_move(from, &r, Use::Evacuate)) continue;
+    }
+    evacuated_bytes_ += size_to_length(r.data->size_);
+    complete_move(from, r);  // after which the buffer may be reused
+  }
+}
+
+// Move the records in use from the next part of the data, so that it can be overwritten.  Has the lock, but releases it.
+//
+// What is in use is found from the index, so it does not matter what else is in the data, for example after a crash.  No
+// more entries are added for that part, as it was written almost an entire pass ago.  Before it may be overwritten:
+//  - All of the copies are durable, as are any removes and values which replaced those which were there.  Otherwise after
+//    a crash the index could still have the old ones.
+//  - There are no entries for it in the index.  If there is one then it was not possible to read it.
+int Gen::evacuate_range() {
+  const uint64_t epoch = evacuate_epoch_, begin = evacuated_ - data_size_;
+  if (begin >= listed_end_ || begin + data_size_ / 8 < listed_end_) {  // or since reinit()
+    const uint64_t pass_end = (begin / data_size_ + 1) * data_size_;
+    const uint64_t end = std::min(begin + std::max(ROUND_TO(data_size_ / 16, SAFE_BLOCK_SIZE), evacuate_bytes_), pass_end);
+    std::vector<Listed> listed;
+    mutex_.unlock();
+    list_records(begin, end, listed);
+    mutex_.lock();
+    if (epoch != evacuate_epoch_) return 0;
+    listed_ = std::move(listed);
+    next_listed_ = 0;
+    listed_end_ = end;
+  }
+  while (next_listed_ < listed_.size() && listed_[next_listed_].position < begin) next_listed_++;
+  std::vector<Listed> batch;
+  uint64_t end = listed_end_;
+  size_t next = next_listed_;
+  if (next < listed_.size()) {
+    // If there is a gap then that may be needed to have the space.
+    if (listed_[next].position >= begin + evacuate_bytes_ || (listed_[next].position > begin && space() < reserve_))
+      end = listed_[next].position;
+    else {
+      end = std::min(begin + evacuate_bytes_, listed_end_);
+      while (next < listed_.size() && listed_[next].position < end) batch.push_back(listed_[next++]);
+    }
+  }
+  if (batch.size()) {
+    mutex_.unlock();
+    move_listed(batch);
+    mutex_.lock();
+    if (epoch != evacuate_epoch_) return 0;
+  }
+  if (sync_upto(header_->write_serial_)) return -1;
+  if (epoch != evacuate_epoch_) return 0;
+  for (auto &l : batch) {
+    const Index old(l.position % data_size_ / ATOMIC_WRITE_SIZE, 0, l.size, 0, (l.position / data_size_) & 1);
+    bool found = false;
+    foreach_entry(l.sector, [&](const Index &i) { found = found || (i.offset_ == old.offset_ && i.phase_ == old.phase_); });
+    if (!found) continue;
+    if (failed_position_ != l.position)
+      hdb()->err("unable to move data which is in use, slice %d generation %d offset %lld", slice_->islice_, igen_,
+                 (long long)(l.position % data_size_));
+    failed_position_ = l.position;
+    return -1;
+  }
+  next_listed_ = next;
+  evacuated_ = end + data_size_;
+  write_condition_.notify_all();
+  return 0;
 }
 
 // Until the new record is complete reads find the old one, so wait for any which there are now.
@@ -2091,17 +2393,20 @@ int Gen::reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vect
     return a.offset_ == b.offset_ && a.phase_ == b.phase_ && a.size_ == b.size_;
   };
   const Index none(0, 0, 0, 0, 0);
-  uint64_t log_bytes = log_entry_size(nkeys);
+  uint64_t log_bytes = log_entry_size(nkeys), replaced = 0;
   Index last = none;
   for (int i = 0; i < nkeys; i++) {
     Index x = none;
     for (auto &f : found[i])
       if (f.same_key) x = f.index;
     if (x.size_) log_bytes += i && same_record(x, last) ? sizeof(uint64_t) : log_entry_size(1);
+    if (database_ && x.size_ && !used_keys_.count(used_key(x))) replaced += size_to_length(x.size_);
     last = x;
   }
-  WriteBuffer *b = get_buffer(log_bytes, size_to_length(size));
-  if (!b || io_error_) return -1;
+  if (database_) log_bytes = std::max<uint64_t>(log_bytes, 2 * log_entry_size(nkeys));  // to move it
+  int error;
+  WriteBuffer *b = get_buffer(log_bytes, size_to_length(size), Use::Write, &error, replaced);
+  if (!b || io_error_) return error;
   // The lock is not released from here on.
   std::vector<Index> old(nkeys, none);
   std::vector<uint64_t> need_entry;
@@ -2116,15 +2421,17 @@ int Gen::reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vect
       old[i] = Index(x.offset_, KEY2TAG(key[i]), x.size_, 0, x.phase_);
       // The entry of one which is about to be overwritten may be reused before this is committed, see reserve_move().
       uint64_t position;
-      same_entry[i] = d || (find_position(x, committed_, data_size_, &position) &&
+      same_entry[i] = d || database_ || (find_position(x, committed_, data_size_, &position) &&
                             submitted_ + 2 * WRITE_BUFFERS * hdb()->write_buffer_size_ <= position + data_size_);
     });
     if (!ok || changed) return 1;
     if (!same_entry[i]) need_entry.push_back(key[i]);
   }
-  if (need_entry.size() && check_index_space(need_entry.data(), need_entry.size())) return -1;
+  if (need_entry.size() && check_index_space(need_entry.data(), need_entry.size()))
+    return database_ ? HashDB::ERROR_INDEX_FULL : -1;
   Data *d = add_record(this, b, key, nkeys, size);
   count_written(size_to_length(size));
+  pending_used_ += size_to_length(size);
   d->replaces_ = 1;
   Index index(d->offset_, 0, d->size_, 0, d->phase_);
   for (int i = 0, end; i < nkeys; i = end) {

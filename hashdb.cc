@@ -174,6 +174,18 @@ static std::vector<Gen *> all_gens(HDB *hdb) {
   return all;
 }
 
+void HDB::stop_evacuating() {
+  for (Gen *g : all_gens(this)) g->stop_evacuating();
+}
+
+// First check that all can be, as it can not be changed back.  If there is a crash then the next open() does the rest.
+int HDB::convert_to_database() {
+  int r = 0;
+  for (int i = 0; i < 2 && !r; i++)
+    for (Gen *g : all_gens(this)) r = r || g->convert_to_database();
+  return r ? -1 : 0;
+}
+
 int HashDB::open(int options) {
   HDB *hdb = ((HDB *)this);
   hdb->read_only_ = (options & HDB_READ_ONLY) ? true : false;
@@ -204,9 +216,11 @@ int HashDB::open(int options) {
   } else
     r = open_slices(hdb);
   if (!r && !all.empty()) {
+    if (retention_ == Retention::Database && !hdb->read_only_) r = hdb->convert_to_database();
     hdb->cache_ = all[0]->header_->retention_ == RETENTION_CACHE;
+    hdb->database_ = all[0]->header_->retention_ == RETENTION_DATABASE;
     for (Gen *g : all)
-      if (g->header_->retention_ != all[0]->header_->retention_) {
+      if (!r && g->header_->retention_ != all[0]->header_->retention_) {
         hdb->err("the slices were created with different retention");
         r = -1;
       }
@@ -215,6 +229,8 @@ int HashDB::open(int options) {
     assert(!hdb->sync_thread_.joinable());
     hdb->exiting_ = 0;
     hdb->sync_thread_ = ThreadPool::thread_create(sync_main, this);
+    if (hdb->database_ && !hdb->read_only_)
+      for (Gen *g : all) g->start_evacuating();
     if (io_uring_threads_ > 0) hdb->batch_reader_ = BatchReader::create(hdb);
   }
   return r;
@@ -352,11 +368,26 @@ struct Writer {
   }
 };
 
+static bool write_replaces(HDB *hdb) { return (hdb->cache_ || hdb->database_) && !hdb->write_adds_; }
+
+static bool is_full(int r) { return r == HashDB::ERROR_FULL || r == HashDB::ERROR_INDEX_FULL; }
+
+// Write to this slice, or if it is full to another.
+static int write_to(HDB *hdb, size_t s, uint64_t *key, int nkeys, uint64_t len, const HashDB::SerializeFn &f,
+                    HashDB::SyncMode mode) {
+  int res = 0;
+  for (size_t i = 0; i < hdb->slice_.size(); i++) {
+    res = hdb->slice_[(s + i) % hdb->slice_.size()]->write(key, nkeys, len, f, mode);
+    if (!is_full(res)) break;
+  }
+  return res;
+}
+
 static void *do_write_job(Writer *w) {
 #ifdef INCOMPLETE_REPLICATION_CODE
   // Replication code logic would go here, adapted for job-based execution
 #endif
-  w->result = w->s->write(w->key, w->nkeys, w->value_len, w->serializer, w->mode);
+  w->result = write_to(w->s->hdb_, w->s->islice_, w->key, w->nkeys, w->value_len, w->serializer, w->mode);
 
   if (w->pending_count->fetch_sub(1) == 1) {
     Writer *head = w->head;
@@ -381,9 +412,9 @@ static void *do_write_job(Writer *w) {
 int HashDB::write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback,
                   SyncMode mode) {
   HDB *hdb = ((HDB *)this);
-  if (hdb->cache_ && !write_adds_) return replace(key, nkeys, value_len, serializer, callback, mode);
+  if (write_replaces(hdb)) return replace(key, nkeys, value_len, serializer, callback, mode);
   size_t s = hdb->current_write_slice_++ % hdb->slice_.size();
-  if (!callback) return hdb->slice_[s]->write(key, nkeys, value_len, serializer, mode);
+  if (!callback) return write_to(hdb, s, key, nkeys, value_len, serializer, mode);
 #ifdef INCOMPLETE_REPLICATION_CODE
   {
     int r = 0;
@@ -457,6 +488,7 @@ static int replace_value(HDB *hdb, uint64_t *key, int nkeys, const void *data, u
   Gen *target = nullptr;
   std::vector<uint64_t> elsewhere;  // keys which only have values in other places, to be removed once this one is durable
   Reservation r;
+  size_t last = 0, full = 0;  // the last one tried, and how many were full
   while (true) {
     std::vector<std::vector<std::vector<FoundValue>>> found(all.size(), std::vector<std::vector<FoundValue>>(nkeys));
     for (size_t g = 0; g < all.size(); g++)
@@ -466,7 +498,9 @@ static int replace_value(HDB *hdb, uint64_t *key, int nkeys, const void *data, u
     for (int i = 0; i < nkeys && t == all.size(); i++)
       for (size_t g = 0; g < all.size() && t == all.size(); g++)
         if (any(found[g][i])) t = g;
-    if (t == all.size()) t = hdb->current_write_slice_++ % hdb->slice_.size() * hdb->init_generations_;
+    const bool is_new = t == all.size();
+    if (is_new) t = full ? (last + 1) % all.size() : hdb->current_write_slice_++ % hdb->slice_.size() * hdb->init_generations_;
+    last = t;
     target = all[t];
     elsewhere.clear();
     int res = 0;
@@ -491,7 +525,8 @@ static int replace_value(HDB *hdb, uint64_t *key, int nkeys, const void *data, u
       std::lock_guard<std::mutex> lock(target->mutex_);
       res = target->reserve_replace(key, nkeys, len, found[t], &r);
     }
-    if (res < 0) return -1;
+    if (is_new && is_full(res) && ++full < all.size()) continue;
+    if (res < 0) return res;
     if (!res) break;
   }
   target->complete_value(r, data, len);
@@ -642,6 +677,7 @@ int HashDB::close() {
     thread_pool_.reset();
   }
   hdb->batch_reader_.reset();  // which these may have tried to use
+  hdb->stop_evacuating();
   int res = close_slices(hdb);
   hdb->mutex_.lock();
   hdb->io_pool_.reset();
@@ -671,6 +707,7 @@ void HDB::crash() {
     }
   }
   if (hdb->batch_reader_) hdb->batch_reader_->stop();
+  hdb->stop_evacuating();
   // Explicitly do NOT close slices or sync
   // But we might want to close file descriptors to avoid resource leaks in test runner
   hdb->mutex_.lock();
@@ -798,7 +835,7 @@ void fail(const char *str, ...) {
 }
 
 int HashDB::write(uint64_t *key, int nkeys, const void *data, int len, WriteCallback callback, SyncMode mode) {
-  if (((HDB *)this)->cache_ && !write_adds_) return replace(key, nkeys, data, len, callback, mode);
+  if (write_replaces((HDB *)this)) return replace(key, nkeys, data, len, callback, mode);
   return write(
       key, nkeys, len,
       [data, len](std::span<uint8_t> buf) {
@@ -809,7 +846,7 @@ int HashDB::write(uint64_t *key, int nkeys, const void *data, int len, WriteCall
 }
 
 int HashDB::write(uint64_t key, const void *data, int len, WriteCallback callback, SyncMode mode) {
-  if (((HDB *)this)->cache_ && !write_adds_) return replace(key, data, len, callback, mode);
+  if (write_replaces((HDB *)this)) return replace(key, data, len, callback, mode);
   // without a callback the caller cannot know when "data" may be reused, so copy it before returning
   if (!callback) return write(&key, 1, data, len, nullptr, mode);
   uint64_t *k = new uint64_t(key);

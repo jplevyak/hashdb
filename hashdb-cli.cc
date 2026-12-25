@@ -210,7 +210,7 @@ int main(int argc, char **argv) {
          << "concurrency_        : " << hdb->concurrency_ << "\n"
          << "sync_wait_msec_     : " << hdb->sync_wait_msec_ << "\n"
          << "chain_collisions_   : " << hdb->chain_collisions_ << "\n"
-         << "retention           : " << (hdb->cache_ ? "cache" : "fifo") << "\n"
+         << "retention           : " << (hdb->database_ ? "database" : hdb->cache_ ? "cache" : "fifo") << "\n"
          << "check_hash_         : " << hdb->check_hash_ << "\n"
          << "read_only_          : " << hdb->read_only_ << "\n"
          << "init_generations_   : " << hdb->init_generations_ << "\n"

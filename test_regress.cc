@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
+#include <set>
 #include <barrier>
 #include <cerrno>
 #include <format>
@@ -28,18 +30,7 @@ using Mode = HashDB::SyncMode;
 using Hits = std::vector<HashDB::Extent>;
 
 static const uint64_t SIZE = 100000000;
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
-#define SLOW 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
-#define SLOW 1
-#endif
-#endif
-#ifdef SLOW  // also if the computer is busy
-static const int TIMEOUT = 180;  // seconds
-#else
-static const int TIMEOUT = 60;  // seconds
-#endif
+static const int TIMEOUT = 180;  // seconds, only for those which hang as the disk may be slow
 
 #define CHECK(_c)                                                  \
   do {                                                             \
@@ -3065,7 +3056,8 @@ static void cache_limit() {
   };
   for (int i = 0; i < 3; i++) read_all();
   uint64_t refreshed = g->refreshed_, serial = g->header_->write_serial_;
-  CHECK(refreshed && refreshed * 4096 <= g->data_size_ / 4 + 32768);
+  // The limit is checked before each of those which another thread does.
+  CHECK(refreshed && refreshed * 4096 <= g->data_size_ / 4 + db->write_buffer_size_ + 32768);
   uint64_t found = read_all();
   CHECK(read_all() == found && g->refreshed_ == refreshed && g->header_->write_serial_ == serial);
   for (int i = 0; i < 20; i++) {
@@ -3181,7 +3173,11 @@ static void cache_concurrently() {
   for (int t = 0; t < 6; t++)
     threads.emplace_back([&, t] {
       std::mt19937_64 rng(t);
+      // Changes are as often as the position moves, so that values become old however fast the reads are.
+      uint64_t changed = g->submitted_;
       while (!stop) {
+        const bool change = g->submitted_ - changed > g->data_size_ / 50;
+        if (change) changed = g->submitted_;
         std::vector<uint64_t> keys(1 + rng() % 8), before;
         for (auto &k : keys) before.push_back(last[k = rng() % KEYS]);
         auto check = [&](size_t i, const std::string &s) {
@@ -3201,7 +3197,7 @@ static void cache_concurrently() {
           std::string s;
           if (!get(db.get(), keys[0], &s)) {
             check(0, s);
-            if (rng() % 50 == 0) {
+            if (change && rng() % 10 == 0) {
               Hits h;
               std::lock_guard<std::mutex> lock(order[keys[0]]);
               if (!db->read(keys[0], h)) {
@@ -3212,7 +3208,7 @@ static void cache_concurrently() {
           } else
             misses++;
         }
-        if (rng() % 10 == 0) {
+        if (change) {
           uint64_t k = rng() % KEYS;
           std::lock_guard<std::mutex> lock(order[k]);
           std::string s = value(k, last[k] + 1);
@@ -3230,6 +3226,343 @@ static void cache_concurrently() {
   for (auto &t : threads) t.join();
   printf("%lu hits, %lu misses, %lu refreshed\n", hits.load(), misses.load(), g->refreshed_.load());
   CHECK(g->refreshed_ > 100 && !db->close());
+}
+
+static std::unique_ptr<HashDB> open_database(std::function<void(HashDB *)> f = {}, Retention r = Retention::Database) {
+  return open_cache(r, [&](HashDB *db) {
+    db->write_buffer_size_ = 128 << 10;
+    if (f) f(db);
+  });
+}
+
+// What is counted as in use is the same as what is.
+static void check_used(HashDB *db) {
+  for (auto &s : ((HDB *)db)->slice_) {
+    Gen *g = s->gen_[0].get();
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    g->commit_upto(g->header_->write_serial_);
+    auto keys = g->used_keys_;
+    uint64_t used = g->used_;
+    CHECK(used == g->count_used() && keys == g->used_keys_ && !g->pending_used_);
+  }
+}
+
+// Write values which replace each other.
+static void churn(HashDB *db, uint64_t bytes) {
+  static uint64_t n = 0;
+  std::string v(20000, 'c');
+  for (uint64_t b = 0; b < bytes; b += 20480) CHECK(!db->replace(1000000 + n++ % 20, v.data(), v.size()));
+}
+
+// Everything is kept, for many passes, with records which are removed or are still used for only some of the keys.
+static void database_keeps() {
+  std::mt19937_64 rng(1);
+  std::map<uint64_t, std::string> values;
+  std::set<uint64_t> gone;
+  auto check = [&](HashDB *db) {
+    for (auto &[k, v] : values) CHECK(has(db, k, v));
+    for (uint64_t k : gone) CHECK(get(db, k) == 1);
+    check_used(db);
+  };
+  auto db = open_database();
+  uint64_t next = 1, written = 0;
+  for (int i = 0; i < 3; i++) {
+    Gen *g = first_gen(db.get());
+    uint64_t end = g->submitted_ + (i ? 1 : 3) * g->data_size_;
+    while (g->submitted_ < end) {
+      uint64_t keys[3];
+      int n = rng() % 4 ? 1 : 3;
+      std::string v(rng() % (rng() % 10 ? 4000 : 100000), 'a' + rng() % 26);
+      bool replace = values.size() && rng() % 4 == 0;
+      for (int k = 0; k < n; k++) keys[k] = next++;
+      if (replace) {
+        auto it = values.lower_bound(rng() % next);
+        keys[0] = it == values.end() ? values.begin()->first : it->first;
+      }
+      int r = db->write(keys, n, v.data(), v.size(), rng() % 100 ? Mode::Async : Mode::Flush);
+      CHECK(!r || r == HashDB::ERROR_FULL);
+      if (!r) {
+        for (int k = 0; k < n; k++) values[keys[k]] = v;
+        written += v.size();
+      }
+      for (int x = 0; x < (r ? 30 : 1) && values.size(); x++) {
+        if (!r && rng() % 3) continue;
+        auto it = values.lower_bound(rng() % next);
+        if (it == values.end()) it = values.begin();
+        Hits hits;
+        std::vector<uint64_t> all;
+        const uint64_t removed = it->first;
+        CHECK(!db->read(removed, hits) && hits.size() == 1 && !db->get_keys(hits[0].data, all));
+        CHECK(!db->remove(hits[0].data));
+        // Others for that record are removed, unless they have been replaced.
+        for (uint64_t k : all)
+          if (get(db.get(), k) == 1) {
+            values.erase(k);
+            gone.insert(k);
+          }
+        CHECK(!values.count(removed));
+        db->free_chunk(hits[0].data);
+      }
+    }
+    check(db.get());
+    {
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      CHECK(g->evacuated_bytes_ && g->used_ > g->data_size_ / 2);
+    }
+    CHECK(!db->close());
+    db = open_database({}, i % 2 ? Retention::Stored : Retention::Database);
+    check(db.get());
+  }
+}
+
+static void database_full() {
+  auto db = open_database();
+  Gen *g = first_gen(db.get());
+  std::string v(4000, 'v');
+  uint64_t n = 0;
+  int r;
+  while (!(r = put(db.get(), n, v))) n++;
+  CHECK(r == HashDB::ERROR_FULL && n * 4096 > g->data_size_ * 78 / 100 && n * 4096 <= g->data_size_ * 8 / 10);
+  CHECK(put(db.get(), n, v) == HashDB::ERROR_FULL && get(db.get(), n) == 1);
+  CHECK(put(db.get(), 0, std::string(8000, 'x')) == HashDB::ERROR_FULL && has(db.get(), 0, v));
+  // Values can be replaced by others of the same size, for as long as needed.
+  std::string v2(4000, 'w');
+  for (int pass = 0; pass < 3; pass++)
+    for (uint64_t k = 0; k < n; k += 3) CHECK(!put(db.get(), k, v2));
+  for (uint64_t k = 0; k < n; k++) CHECK(has(db.get(), k, k % 3 ? v : v2));
+  // Removing makes space.
+  Hits hits;
+  CHECK(!db->read(1, hits) && !db->remove(hits[0].data) && !put(db.get(), n, v));
+  db->free_chunk(hits[0].data);
+  CHECK(put(db.get(), n + 1, v) == HashDB::ERROR_FULL);
+  check_used(db.get());
+  // It does not move anything if there are no writes.
+  CHECK(!put(db.get(), 3, v, Mode::Flush));
+  usleep(200000);
+  uint64_t moved = g->evacuated_bytes_;
+  usleep(200000);
+  CHECK(moved == g->evacuated_bytes_ && !db->close());
+  db = open_database();
+  usleep(200000);
+  g = first_gen(db.get());
+  CHECK(g->evacuated_bytes_ < g->data_size_ / 8 && put(db.get(), n + 1, v) == HashDB::ERROR_FULL);
+  CHECK(!db->close());
+  // The index can also be full, at which other keys can still be written.
+  CHECK(!unlink("cache.data"));
+  db = open_database();
+  auto same_bucket = [](uint64_t i) { return (i + 1) << 48 | 5; };
+  n = 0;
+  while (!(r = put(db.get(), same_bucket(n), "v"))) n++;
+  CHECK(r == HashDB::ERROR_INDEX_FULL && n > 8 && !put(db.get(), 6000, "v"));
+  CHECK(put(db.get(), same_bucket(n), "v") == HashDB::ERROR_INDEX_FULL && !put(db.get(), same_bucket(0), "w"));
+  db->write_adds_ = true;
+  CHECK(put(db.get(), same_bucket(n), "v") == HashDB::ERROR_INDEX_FULL && !put(db.get(), 6000, "w"));
+  // With several slices the others are used, in each way of writing.
+  for (int how = 0; how < 3; how++) {
+    CHECK(!db->close() && !unlink("cache.data"));
+    db = HashDB::create();
+    db->retention_ = Retention::Database;
+    db->write_buffer_size_ = 128 << 10;
+    db->write_adds_ = how;
+    CHECK(!db->slice("cache.data", 32 << 20) && !db->slice("other.data", 48 << 20) && !db->open());
+    std::string big(100000, 'b');
+    uint64_t space = 0;
+    for (auto &s : ((HDB *)db.get())->slice_) space += s->gen_[0]->used_limit_;
+    for (n = 0;; n++) {
+      std::atomic<int> done{0};
+      if (how == 2) {
+        CHECK(!db->write(n, big.data(), big.size(), [&](int x) { r = x, done = 1; }));
+        wait_for(done, 1);
+      } else
+        r = put(db.get(), n, big);
+      if (r) break;
+    }
+    CHECK(r == HashDB::ERROR_FULL && n * size_to_length(length_to_size(100100)) > space * 95 / 100);
+    for (uint64_t k = 0; k < n; k++) CHECK(has(db.get(), k, big));
+    CHECK(!db->close() && !unlink("other.data"));
+  }
+}
+
+// A value which can not be read is not dropped: there are no more writes until it is removed.
+static void database_corrupt() {
+  auto db = open_database();
+  Gen *g = first_gen(db.get());
+  for (uint64_t k = 1; k < 100; k++) CHECK(!put(db.get(), k, std::string(1000, 'a' + k % 26)));
+  CHECK(!put(db.get(), 100, "", Mode::Flush));
+  Index i = index_entry(g, 50);
+  uint8_t *b = (uint8_t *)new_aligned(4096);
+  const off_t o = g->data_offset_ + ROUND_DOWN((uint64_t)i.offset_ * ATOMIC_WRITE_SIZE, 4096);
+  CHECK(pread(g->slice_->fd_, b, 4096, o) == 4096);
+  b[(uint64_t)i.offset_ * ATOMIC_WRITE_SIZE % 4096 + 300] ^= 1;
+  CHECK(pwrite(g->slice_->fd_, b, 4096, o) == 4096);
+  delete_aligned(b);
+  std::string v(20000, 'c');
+  int r = 0;
+  uint64_t n = 0;
+  while (!r && g->submitted_ < 5 * g->data_size_) r = db->replace(1000 + n++ % 20, v.data(), v.size());
+  CHECK(r == -1 && !g->io_error_ && g->submitted_ < 4 * g->data_size_ && db->replace(1000, v.data(), v.size()) == -1);
+  for (uint64_t k = 1; k < 100; k++) CHECK(k == 50 || has(db.get(), k, std::string(1000, 'a' + k % 26)));
+  Hits hits;
+  CHECK(!db->read(50, hits) && !db->remove(hits[0].data));
+  db->free_chunk(hits[0].data);
+  for (int t = 0; t < 100 && r; t++) {
+    usleep(50000);
+    r = db->replace(1000, v.data(), v.size());
+  }
+  CHECK(!r);
+  churn(db.get(), 3 * g->data_size_);
+  for (uint64_t k = 1; k < 100; k++) CHECK(k == 50 ? get(db.get(), k) == 1 : has(db.get(), k, std::string(1000, 'a' + k % 26)));
+}
+
+static void database_convert() {
+  auto fails = [](Retention r, std::function<void(HashDB *)> f = {}) {
+    auto db = HashDB::create();
+    db->retention_ = r;
+    db->write_buffer_size_ = 128 << 10;
+    if (f) f(db.get());
+    return db->slice("cache.data") || db->open();
+  };
+  const std::string v(4000, 'v');
+  for (Retention from : {Retention::Fifo, Retention::Cache}) {
+    auto db = open_database({}, from);
+    Gen *g = first_gen(db.get());
+    const uint64_t size = g->data_size_;
+    // Too much is in use.
+    uint64_t n = 0;
+    for (; n < size * 9 / 10 / 4096; n++) CHECK(!put(db.get(), n, v));
+    CHECK(!db->close() && fails(Retention::Database) && !fails(Retention::Stored) && !fails(from));
+    db = open_database({}, from);
+    for (uint64_t k = 0; k < n; k += 2) {
+      Hits hits;
+      CHECK(!db->read(k, hits) && !db->remove(hits[0].data));
+      db->free_chunk(hits[0].data);
+    }
+    CHECK(!db->close());
+    db = open_database();
+    churn(db.get(), 3 * size);
+    for (uint64_t k = 0; k < n; k++) CHECK(k % 2 ? has(db.get(), k, v) : get(db.get(), k) == 1);
+    check_used(db.get());
+    CHECK(!db->close() && fails(Retention::Fifo) && fails(Retention::Cache) && !fails(Retention::Stored));
+    CHECK(fails(Retention::Database, [](HashDB *db) { db->chain_collisions_ = true; }));
+    CHECK(fails(Retention::Database, [](HashDB *db) { db->write_buffer_size_ = 4 << 20; }));  // too small for it
+    db = HashDB::create();
+    CHECK(!db->slice("cache.data") && !db->open(HashDB::HDB_READ_ONLY) && has(db.get(), 1, v) && put(db.get(), 1, v) == -1);
+    CHECK(!db->close());
+    // Earlier code must not open it.
+    Header *h = (Header *)new_aligned(4096);
+    int fd = open("cache.data", O_RDONLY);
+    CHECK(pread(fd, h, 4096, 0) == 4096 && h->major_version_ == 2 && h->retention_ == RETENTION_DATABASE && !close(fd));
+    delete_aligned(h);
+    // It can be changed back by clearing it.
+    db = HashDB::create();
+    db->retention_ = Retention::Fifo;
+    CHECK(!db->slice("cache.data") && !db->reinitialize() && !db->open() && get(db.get(), 1) == 1 && !db->close());
+    CHECK(!fails(Retention::Fifo) && !unlink("cache.data"));
+  }
+  // After a crash some of the data may have been overwritten.
+  crash_after([] {
+    auto db = open_database({}, Retention::Fifo);
+    put(db.get(), 1, "one", Mode::Flush);
+    _exit(0);
+  });
+  CHECK(!fails(Retention::Fifo) && fails(Retention::Database) && !fails(Retention::Fifo));
+  // Interrupted after the first of two slices.
+  unlink("cache.data");
+  auto two = [](Retention r) {
+    auto db = HashDB::create();
+    db->retention_ = r;
+    db->write_buffer_size_ = 128 << 10;
+    CHECK(!db->slice("cache.data", 32 << 20) && !db->slice("other.data", 32 << 20));
+    return db;
+  };
+  auto db = two(Retention::Fifo);
+  CHECK(!db->open());
+  for (uint64_t k = 0; k < 100; k++) CHECK(!put(db.get(), k, v));
+  CHECK(!db->close());
+  db = HashDB::create();
+  db->retention_ = Retention::Database;
+  db->write_buffer_size_ = 128 << 10;
+  CHECK(!db->slice("cache.data") && !db->open() && !db->close());
+  CHECK(two(Retention::Stored)->open() && two(Retention::Fifo)->open());
+  db = two(Retention::Database);
+  CHECK(!db->open());
+  for (uint64_t k = 0; k < 100; k++) CHECK(has(db.get(), k, v));
+  CHECK(!db->close() && !two(Retention::Stored)->open());
+}
+
+// Each step of evacuation can be passed by other changes.
+static void database_concurrently() {
+  auto db = open_database();
+  Gen *g = first_gen(db.get());
+  const int KEYS = 1500, THREADS = 6;
+  std::vector<std::thread> threads;
+  std::atomic<bool> stop{false};
+  auto value = [](uint64_t k, uint32_t v) {
+    std::string s(4 + (k * 97 + v) * 31 % (k % 50 ? 8000 : 60000), 'a' + (k + v) % 26);
+    memcpy(s.data(), &v, 4);
+    return s;
+  };
+  std::vector<std::atomic<uint32_t>> version(KEYS);  // 0 if removed
+  for (int t = 0; t < THREADS; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      uint32_t next = 1;
+      while (!stop) {
+        const uint64_t k = rng() % (KEYS / THREADS) * THREADS + t;  // each is changed by one thread
+        const uint32_t v = version[k];
+        Hits hits;
+        CHECK(db->read(k, hits) == !v && hits.size() == (v != 0));
+        if (v) CHECK(std::string((char *)hits[0].data, hits[0].len) == value(k, v));
+        if (v && rng() % 4 == 0) {
+          CHECK(!db->remove(hits[0].data, rng() % 50 ? Mode::Async : Mode::Sync));
+          version[k] = 0;
+        } else {
+          std::string s = value(k, ++next);
+          int r = put(db.get(), k, s, rng() % 50 ? Mode::Async : Mode::Sync);
+          CHECK(!r || r == HashDB::ERROR_FULL);
+          if (!r) version[k] = next;
+        }
+        for (auto &h : hits) db->free_chunk(h.data);
+        // Those of the others, which always have a value or none.
+        for (auto &r : get_many(db.get(), {rng() % KEYS, rng() % KEYS})) CHECK(r.result >= 0 && r.values.size() <= 1);
+      }
+    });
+  while (g->submitted_ < 12 * g->data_size_) usleep(10000);
+  stop = true;
+  for (auto &t : threads) t.join();
+  check_used(db.get());
+  CHECK(g->evacuated_bytes_ > g->data_size_ / 32 && !db->close());
+  db = open_database();
+  for (int k = 0; k < KEYS; k++) CHECK(version[k] ? has(db.get(), k, value(k, version[k])) : get(db.get(), k) == 1);
+}
+
+// While values are being moved, and writes are waiting for that.
+static void database_reinitialize() {
+  auto db = open_database();
+  Gen *g = first_gen(db.get());
+  for (int i = 0; i < 15; i++) {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 3; t++)
+      threads.emplace_back([&, t] {
+        std::string v(3000, 'v');
+        for (uint64_t k = 0; !stop; k++) {
+          int r = put(db.get(), k % 1500 * 4 + t, v);
+          CHECK(!r || r == HashDB::ERROR_FULL);
+        }
+      });
+    uint64_t end = g->submitted_ + g->data_size_ * 3 / 2;
+    while (g->submitted_ < end) usleep(1000);
+    CHECK(!db->reinitialize());
+    stop = true;
+    for (auto &t : threads) t.join();
+    CHECK(!db->reinitialize() && get(db.get(), 0) == 1);
+    check_used(db.get());
+    CHECK(!g->used_keys_.size());
+  }
+  CHECK(!put(db.get(), 1, "one") && !db->close());
+  db = open_database();
+  CHECK(has(db.get(), 1, "one") && get(db.get(), 0) == 1);
 }
 
 // A buffer is not reused while a value is being read from it, and a value is not read from a buffer which was.
@@ -3388,6 +3721,8 @@ static const std::map<std::string, void (*)()> tests = {
     T(move_concurrently), T(move_crash),
     T(replace), T(replace_errors), T(replace_in_full_sector), T(replace_same_key), T(replace_while_copying), T(replace_concurrently), T(replace_crash),
     T(retention), T(cache_keeps), T(cache_limit), T(cache_does_not_wait), T(cache_close_waits), T(cache_other_key), T(cache_concurrently),
+    T(database_keeps), T(database_full), T(database_corrupt), T(database_convert), T(database_concurrently),
+    T(database_reinitialize),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
 #undef T
 };
@@ -3399,17 +3734,43 @@ int main(int argc, char **argv) {
     for (auto &t : tests) names.push_back(t.first);
   struct Child {
     std::string name, dir;
+    std::chrono::steady_clock::time_point start;
   };
+  const size_t MAX_RUNNING = 12;  // more only wait for the disk, till they time out
   std::vector<std::pair<std::string, uint64_t>> runs;
   for (auto &name : names)
     for (uint64_t s : {0, 4096}) runs.push_back({name, s});
   std::map<pid_t, Child> children;
+  int failed = 0;
+  auto wait_for_one = [&] {
+    int status;
+    pid_t pid = wait(&status);
+    if (pid < 0) return;
+    auto &c = children[pid];
+    const long ms = (std::chrono::steady_clock::now() - c.start) / std::chrono::milliseconds(1);
+    if (!status) {
+      printf("PASS: %s (%.1f s)\n", c.name.c_str(), ms / 1000.);
+    } else {
+      failed++;
+      printf("FAIL: %s: %s %d (%.1f s)\n", c.name.c_str(), WIFSIGNALED(status) ? "signal" : "exit",
+             WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), ms / 1000.);
+      if (FILE *f = fopen((c.dir + "/log").c_str(), "r")) {
+        char line[512];
+        for (int n = 0; n < 40 && fgets(line, sizeof(line), f); n++) printf("    %s", line);
+        fclose(f);
+      }
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(c.dir, ignored);  // made by mkdtemp() below
+    children.erase(pid);
+  };
   for (auto &[name, sector_size] : runs) {
     auto t = tests.find(name);
     if (t == tests.end()) {
       fprintf(stderr, "unknown test '%s'\n", name.c_str());
       return 1;
     }
+    while (children.size() >= MAX_RUNNING) wait_for_one();
     char dir[] = "test_regress.XXXXXX";
     if (!mkdtemp(dir)) {
       perror("mkdtemp");
@@ -3429,27 +3790,9 @@ int main(int argc, char **argv) {
       t->second();
       exit(0);
     }
-    children[pid] = {name + (sector_size ? " (4KB sectors)" : ""), dir};
+    children[pid] = {name + (sector_size ? " (4KB sectors)" : ""), dir, std::chrono::steady_clock::now()};
   }
-  int failed = 0, status;
-  for (pid_t pid; (pid = wait(&status)) > 0;) {
-    auto &c = children[pid];
-    if (!status) {
-      printf("PASS: %s\n", c.name.c_str());
-    } else {
-      failed++;
-      printf("FAIL: %s: %s %d\n", c.name.c_str(), WIFSIGNALED(status) ? "signal" : "exit",
-             WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
-      if (FILE *f = fopen((c.dir + "/log").c_str(), "r")) {
-        char line[512];
-        for (int n = 0; n < 40 && fgets(line, sizeof(line), f); n++) printf("    %s", line);
-        fclose(f);
-      }
-    }
-    for (auto f : {"/log", "/hashdb.data", "/s0/hashdb.data", "/s1/hashdb.data", "/s2/hashdb.data"})
-      unlink((c.dir + f).c_str());
-    for (auto d : {"/s0", "/s1", "/s2", ""}) rmdir((c.dir + d).c_str());
-  }
+  while (children.size()) wait_for_one();
   printf("%zu tests, %d failed\n", runs.size(), failed);
   return failed != 0;
 }
