@@ -78,6 +78,9 @@ extern "C" int statx(int fd, const char *path, int flags, unsigned mask, struct 
   return r;
 }
 
+static off_t count_reads_from = -1;  // count the bytes read from this offset on
+static std::atomic<uint64_t> bytes_read{0};
+
 static bool is_direct(int fd) { return fcntl(fd, F_GETFL) & O_DIRECT; }
 
 extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
@@ -86,6 +89,7 @@ extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
     errno = EINVAL;
     return -1;
   }
+  if (count_reads_from >= 0 && offset >= count_reads_from) bytes_read += count;
   if (during_read && count > SAFE_BLOCK_SIZE) {
     first = SAFE_BLOCK_SIZE;
     if (syscall(SYS_pread64, fd, buf, first, offset) != (ssize_t)first) return -1;
@@ -2278,6 +2282,176 @@ static void move_in_log() {
   }
 }
 
+// Recovery uses the log for the header on disk and then the current one, so that only the data since the last log record is
+// read.  With large values that is because the log is also written when its buffer is not full.
+enum class LogDamage { None, LastOfPrevious, FirstOfCurrent };
+
+static void recover_logs(size_t len, HashDB::Retention mode, LogDamage damage) {
+  const uint64_t INTERVAL = 2 << 20;
+  auto open_logs = [&] {
+    auto db = HashDB::create();
+    db->init_data_per_index_ = 512;  // so that the index has several parts
+    db->log_interval_ = INTERVAL;
+    db->retention_ = mode;
+    CHECK(!db->slice(".", SIZE) && !db->open());
+    return db;
+  };
+  auto value = [&](uint64_t i) { return std::to_string(i) + std::string(len + i % 7 * 100, 'a' + i % 26); };
+  auto key = [](uint64_t i) { return (i + 1) * 0x9E3779B97F4A7C15ull; };
+  struct Shared {
+    uint64_t keys, behind;
+  } *shared = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  uint64_t first = 0;
+  uint64_t log_offset[2], data_offset, data_size;
+  {
+    auto db = open_logs();
+    CHECK(!db->reinitialize());
+    Gen *g = first_gen(db.get());
+    for (int i = 0; i < 2; i++) log_offset[i] = g->log_offset_[i];
+    data_offset = g->data_offset_, data_size = g->data_size_;
+    CHECK(!db->close());
+  }
+  // Each starts from what the one before it recovered, with what is left in the logs from then.
+  for (double part : {0.28, 0.45, 0.1, 0.33, 0.7}) {
+    crash_after([&] {
+      auto db = open_logs();
+      Gen *g = first_gen(db.get());
+      const uint64_t end = g->submitted_ + data_size * part;
+      uint64_t i = first;
+      for (; g->submitted_ < end; i++) {
+        CHECK(!put(db.get(), key(i), value(i)));
+        {  // otherwise with a slow disk it could be far behind
+          std::unique_lock<std::mutex> lock(g->mutex_);
+          g->write_condition_.wait(lock, [&] { return !g->log_writing_; });
+        }
+        if (i > first && i % 10 == 3) {
+          Hits hits;
+          CHECK(!db->read(key(i - 1), hits) && hits.size() == 1 && !db->remove(hits[0].data));
+          db->free_chunk(hits[0].data);
+        }
+      }
+      CHECK(!put(db.get(), key(i), value(i), Mode::Flush));
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      shared->keys = i + 1;
+      shared->behind = g->submitted_ - g->disk_total_;
+      _exit(0);
+    });
+    CHECK(shared->behind >= data_size * std::min(part, 0.25) * 0.9);
+    bool damaged = false;
+    if (damage != LogDamage::None) {
+      int fd = open("hashdb.data", O_RDWR);
+      CHECK(fd >= 0);
+      std::vector<char> b(SAFE_BLOCK_SIZE);
+      CHECK(syscall(SYS_pread64, fd, b.data(), b.size(), 0) == (ssize_t)b.size());
+      const Header h = *(Header *)b.data();
+      const int log = damage == LogDamage::LastOfPrevious ? h.index_serial_ & 1 : !(h.index_serial_ & 1);
+      off_t record = -1;
+      LogHeader l;
+      for (off_t o = log_offset[log];; o += l.size_) {
+        CHECK(syscall(SYS_pread64, fd, &l, sizeof(l), o) == sizeof(l));
+        if (l.magic_ != LOG_MAGIC || !l.size_ || l.last_write_serial_ < h.write_serial_) break;
+        if (damage == LogDamage::LastOfPrevious && l.last_write_serial_ != h.write_serial_) break;
+        record = o;
+        if (damage == LogDamage::FirstOfCurrent) break;
+      }
+      if (record >= 0) {
+        l.hash_[0]++;
+        CHECK(syscall(SYS_pwrite64, fd, &l, sizeof(l), record) == sizeof(l));
+        damaged = true;
+      }
+      ::close(fd);
+      if (part == 0.28 || part == 0.45) CHECK(damaged);
+    }
+    bytes_read = 0;
+    count_reads_from = data_offset;
+    auto db = open_logs();
+    count_reads_from = -1;
+    const uint64_t read = bytes_read;
+    // Up to an interval in each of the closed and current buffers, those being written, and the read after the end.
+    if (!damaged) CHECK(read <= 2 * INTERVAL + 6 * db->write_buffer_size_);
+    // Recent enough not to have been overwritten.
+    const uint64_t n = shared->keys, recent = data_size / 2 / ROUND_TO(len + 1500, 512);
+    for (uint64_t i = std::max(first, n > recent ? n - recent : 0); i < n; i++)
+      if (i + 2 < n && (i + 1) % 10 == 3) {
+        CHECK(get(db.get(), key(i)) == 1);  // removed
+      } else {
+        CHECK(has(db.get(), key(i), value(i)));
+      }
+    first = n;
+    CHECK(!db->close());
+  }
+  munmap(shared, sizeof(Shared));
+}
+
+static void recover_both_logs() {
+  recover_logs(3000, HashDB::Retention::Fifo, LogDamage::None);
+  unlink("hashdb.data");
+  recover_logs(3000, HashDB::Retention::Cache, LogDamage::None);
+}
+
+static void recover_large_values() { recover_logs(60000, HashDB::Retention::Fifo, LogDamage::None); }
+
+// If a record of the log is lost then those after it, including in the other log, can not be used.
+static void recover_damaged_log() {
+  recover_logs(3000, HashDB::Retention::Fifo, LogDamage::LastOfPrevious);
+  unlink("hashdb.data");
+  recover_logs(3000, HashDB::Retention::Fifo, LogDamage::FirstOfCurrent);
+}
+
+// The log buffers are written in order.  Here the next one is full before the one which was closed could be written, as that
+// also has entries for data in the write buffer after the one which was then written.
+static void recover_closed_log() {
+  static const uint64_t KEYS = 4000;
+  static const int NEXT = 20;
+  auto open_small = [] {
+    auto db = HashDB::create();
+    db->init_data_per_index_ = 256;
+    db->write_buffer_size_ = 64 << 10;
+    db->retention_ = HashDB::Retention::Cache;  // write() replaces
+    CHECK(!db->slice(".", 64 << 20) && !db->open());
+    return db;
+  };
+  auto key = [](uint64_t i) { return (i + 1) * 0x9E3779B97F4A7C15ull; };
+  crash_after([&] {
+    auto db = open_small();
+    Gen *g = first_gen(db.get());
+    for (uint64_t i = 0; i < KEYS; i++) CHECK(!put(db.get(), key(i), "single"));
+    CHECK(!put(db.get(), key(KEYS), "", Mode::Flush));
+    hold_offset = g->index_offset_;
+    std::atomic<bool> stop{false};
+    std::thread filler([&] {
+      for (uint64_t i = 1; !stop; i++) CHECK(!put(db.get(), key(KEYS + i), std::string(3000, 'f')));
+    });
+    // It writes part of the index before the data, without the lock, so meanwhile the next buffer can be used.
+    while (!held) usleep(100);
+    stop = true;
+    db->write_adds_ = true;  // to replace it may wait for the index
+    for (int i = 0; i < NEXT; i++) CHECK(!put(db.get(), key(100000 + i), "in the closed one"));
+    db->write_adds_ = false;
+    db->log_interval_ = 1;
+    hold_offset = -1;
+    filler.join();
+    db->log_interval_ = 1 << 30;
+    {
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      CHECK(g->closed_log_ >= 0 && g->lbuf_[g->closed_log_].committed_write_serial_ > g->submitted_serial_);
+    }
+    // Each has an entry for every old record, so more in the log than in the data.
+    for (uint64_t i = 0; i < KEYS; i += 100) {
+      std::vector<uint64_t> keys;
+      for (uint64_t k = i; k < i + 100; k++) keys.push_back(key(k));
+      CHECK(!db->write(keys.data(), keys.size(), "together", 8));
+    }
+    CHECK(!put(db.get(), key(KEYS), "", Mode::Flush));
+    std::unique_lock<std::mutex> lock(g->mutex_);
+    g->write_condition_.wait(lock, [&] { return !g->log_writing_; });
+    _exit(0);
+  });
+  auto db = open_small();
+  for (int i = 0; i < NEXT; i++) CHECK(has(db.get(), key(100000 + i), "in the closed one"));
+  for (uint64_t i = 0; i < KEYS; i++) CHECK(has(db.get(), key(i), "together"));
+}
+
 // Until the copy is complete reads find the old record, and remove() waits for it.
 static void move_while_copying() {
   auto db = open_db();
@@ -3713,7 +3887,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(reads_without_lock), T(never_missed), T(read_while_wrapping),
     T(read_while_cleaning), T(reinitialize_during_read), T(unverified_after_crash),
     T(changed_during_lookup), T(pass_during_lookup), T(unlocked_lookups), T(read_while_committing),
-    T(clean_overflow), T(recover_full_sector),
+    T(clean_overflow), T(recover_full_sector), T(recover_both_logs), T(recover_large_values), T(recover_damaged_log), T(recover_closed_log),
     T(changing_lookaside), T(changing_buffer),
     T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
     T(chain_while_copying), T(chain_after_throw), T(reinitialize_crash), T(index_before_data),

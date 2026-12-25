@@ -81,7 +81,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 ### What is on disk
 *   **Data**: every write and remove is a record in the data area, with a serial, phase and hash. This is sufficient to recover, the log and index only avoid having to read all of it.
 *   **Index**: written in parts, in cycles. After all parts have been written the header is advanced to the position as of the start of that cycle, so the index on disk always includes everything before the position in the header.
-*   **Log**: the index entries for data after the position in the header. There are two, selected by `index_serial`, as the entries for a cycle are needed till the header has been advanced past it.
+*   **Log**: the index entries for data after the position in the header. There are two, selected by `index_serial`, as the entries for a cycle are needed till the header has been advanced past it. The *current log* is for the cycle in progress, and the *previous log* for the one before, which starts at the header on disk. A record is written when its buffer is full, or once there is `log_interval_` of data (256MB, at most 1/8 of the data area) which is not in the log.
 
 ### Ordering
 1.  The index parts and data are synced before the header is written, and the header is synced before the log or data from before it is overwritten. If an entry for an older value was replaced then the data is also synced before the index parts, as otherwise both values could be lost.
@@ -90,9 +90,10 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 4.  `Flush` and `Sync` return after `fdatasync`. Concurrent callers share a write and a sync. If any write or sync fails no more are accepted until the database is reopened.
 
 ### Recovery
-1.  **Log** (`recover_log`): entries are replayed from the records which match the header on disk and have a valid hash.
-2.  **Data** (`recover_data`): continuing from the last log record, data is indexed while each record has the next serial and a valid hash, following padding to the start of the next pass.
-3.  The index and header are written before the database is used. The serial skips ahead so that records which survived beyond a lost one are never mistaken for later data.
+1.  **Previous log** (`recover_log`): entries are replayed from the records which match the header on disk and have a valid hash.
+2.  **Current log** (`recover_log`): the same, for records which match the first one there. Each has the serial at which the record before it ended (`first_serial_`), so if one was lost, in either log, then those after it are not used.
+3.  **Data** (`recover_data`): continuing from the last log record, data is indexed while each record has the next serial and a valid hash, following padding to the start of the next pass.
+4.  The index and header are written before the database is used. The serial skips ahead so that records which survived beyond a lost one are never mistaken for later data.
 
 Writes which were lost may have partly overwritten older data. After an unclean shutdown (`unverified` in the header) reads verify the hash until that data has been replaced.
 
@@ -124,10 +125,12 @@ HashDB uses a Log-Structured Merge (LSM)-like append-only approach for the curre
     2.  `fdatasync`.
 
 ### Recovery Performance
-Recovery cost is proportional to the amount of data written since the last successful sync/snapshot.
-*   **Log Recovery**: Sequential read of the uncommitted Log area.
-*   **Data Recovery**: Sequential scan of the Data tail (from last commit point).
-*   **Average Cost**: Linear scan of the "dirty" tail (Sequential I/O), which is generally fast.
+*   **Log**: the entries for up to half a pass over the data area, as at full speed the header on disk is up to that far behind. About 0.2 seconds for each million.
+*   **Data**: only what was written since the last log record, about `log_interval_`, or somewhat more if the disk is slow to sync. It is read and hashed by one thread, at about 1 GB/s.
+*   **Index**: read entirely, and the parts which changed are written.
+*   Slices are recovered in parallel.
+
+Measured after killing a process which was writing at full speed, just before the header was advanced: 0.2 seconds for 16GB with values of 16KB, and 1.8 seconds for 8GB with values of 400 bytes.
 
 ## Concurrency
 *   **Thread Pool**: [HDB](hdb.h#11-36) manages a thread pool for parallel operations across slices.

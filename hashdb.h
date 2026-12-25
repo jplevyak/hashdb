@@ -134,6 +134,9 @@ class HashDB {
   int init_data_per_index_ = 16384;
   bool reinit_on_open_error_ = false;
   uint64_t write_buffer_size_ = 1024 * 1024;  // 1MB
+  // The most data to read again after a crash, about.  The log is written once there is this much data which is not in it,
+  // or 1/8 of the data area if that is less, or when its buffer is full.
+  uint64_t log_interval_ = 256 * 1024 * 1024;
   int concurrency_ = 100;                     // * of slices
   int sync_wait_msec_ = 50;
   bool chain_collisions_ = false;  // for write-only only

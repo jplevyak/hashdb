@@ -137,6 +137,7 @@ Set these on the `HashDB` before calling `open()`:
 |---|---|---|
 | `init_data_per_index_` | 16384 | Bytes of storage for each index entry, used when a database is created. **Lower it if your values average less than 16KB**, or writes will fail once the index is full. Each value uses at least 512 bytes. The index is kept in memory, at 8 bytes for each entry, and is limited to 2GB: a slice of about 128GB at 512, or 1TB at 4096. |
 | `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
+| `log_interval_` | 256MB | About the most data to read again after a crash, at most 1/8 of the size. With less, recovery is faster and the disk is synced more often. |
 | `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |
 | `concurrency_` | 100 | Threads per slice for callbacks |
 | `retention_` | `Stored` | `Fifo`, `Cache` or `Database`, for a new database. `Stored` uses what an existing one was created with, or `Fifo` for a new one. Opening an existing one with `Database` converts it, if there is space. |

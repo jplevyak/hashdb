@@ -246,6 +246,7 @@ static std::unique_ptr<HashDB> open_db(const Config &c) {
   db->concurrency_ = 4;
   db->write_buffer_size_ = c.write_buffer_size;
   db->init_data_per_index_ = c.data_per_index;
+  db->log_interval_ = c.write_buffer_size << getpid() % 6;  // often and seldom, up to 1/8 of the data
   db->sync_wait_msec_ = 5;
   CHECK(!db->slice(".", c.size), "slice");
   CHECK(!db->open(), "open");

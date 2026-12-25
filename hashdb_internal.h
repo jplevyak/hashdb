@@ -188,6 +188,7 @@ struct LogHeader {
   uint32_t size_;  // on disk, 0 is length_ rounded up to ATOMIC_WRITE_SIZE
   uint32_t initial_phase_;
   uint32_t final_phase_;
+  uint64_t first_serial_;  // the write_serial_ of the record before this one, which may be in the other log
   uint8_t hash_[32];
 };
 

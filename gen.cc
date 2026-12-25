@@ -399,7 +399,16 @@ int Gen::reinit() {
       if (b.writing_) return true;
     return fsyncing_ || syncing_ || log_writing_;
   };
-  while (busy()) wait();
+  while (true) {
+    if (closed_log_ >= 0) {  // nothing writes it now, and what it is for is discarded
+      WriteBuffer &b = lbuf_[closed_log_];
+      b.cur_ = b.start_ + sizeof(LogHeader);
+      b.writing_ = 0;
+      closed_log_ = -1;
+    }
+    if (!busy()) break;
+    wait();
+  }
   for (auto &b : wbuf_) wait_for_writers(b);  // which do not need the lock
   // The lock is released while writing the index, make writers wait.
   for (auto &b : wbuf_) b.writing_ = 1;
@@ -431,6 +440,8 @@ void Gen::reset_buffers() {
     b.committed_write_serial_ = 0;
   }
   cur_log_ = 0;
+  closed_log_ = -1;
+  log_begin_ = submitted_;
   log_position_ = 0;
   for (auto &b : wbuf_) {
     b.offset_ = b.next_offset_ = none;
@@ -465,11 +476,12 @@ static void hash_log(LogHeader *h, uint8_t *hash) {
 }
 
 // The header on disk is a position for which all earlier data is in the index on disk.  The index
-// may also have later changes, replaying these is harmless.  The log has the index entries for the
-// data which follows, from the last log record on they are recovered from the data itself.
+// may also have later changes, replaying these is harmless.  The previous log has the index entries for
+// the data which follows, and the current one continues from there.  From the last log record on they are
+// recovered from the data itself.
 int Gen::recovery() {
   init_committed();
-  if (recover_log() || recover_data()) return -1;
+  if (recover_log(log_phase()) || recover_log(!log_phase()) || recover_data()) return -1;
   // It was read, but if only the process crashed then it may not be durable.  See write_index_part().
   if (datasync()) return -1;
   header_->write_position_ = committed_write_position_;
@@ -478,24 +490,32 @@ int Gen::recovery() {
   return 0;
 }
 
-int Gen::recover_log() {
+int Gen::recover_log(int log) {
   int ret = 0;
+  // All records in a log are relative to the same header.  For the previous log that is the one on disk.  For the current
+  // one it was not written yet, so take it from the first record, but not if that is left from before the one on disk.
+  bool first = log != log_phase();
+  uint64_t base_position = header_->write_position_, base_serial = header_->write_serial_;
+  uint32_t base_phase = header_->phase_;
   uint64_t size = ROUND_TO(log_buffer_size_, SAFE_BLOCK_SIZE);
   uint8_t *buf = (uint8_t *)new_aligned(size);
   for (uint64_t pos = 0; pos < log_size_;) {
     // The records are not aligned if these were written with a smaller block size.
     uint64_t start = ROUND_DOWN(pos, block_size()), skip = pos - start;
     uint64_t bytes = std::min(size, log_size_ - start);
-    if (pread(slice_->fd_, buf, bytes, log_offset_[log_phase()] + start) != (ssize_t)bytes) {
+    if (pread(slice_->fd_, buf, bytes, log_offset_[log] + start) != (ssize_t)bytes) {
       hdb()->err("unable to read log for gen %d '%s'", igen_, slice_->pathname_);
       ret = -1;
       break;
     }
     LogHeader *h = (LogHeader *)(buf + skip);
-    // All records in the log are relative to the header on disk.
-    if (h->magic_ != LOG_MAGIC || h->initial_phase_ != header_->phase_ ||
-        h->last_write_position_ != header_->write_position_ || h->last_write_serial_ != header_->write_serial_ ||
-        h->length_ < sizeof(LogHeader) || h->length_ > log_size_ - pos)
+    if (first && h->magic_ == LOG_MAGIC && h->last_write_serial_ >= base_serial) {
+      base_position = h->last_write_position_;
+      base_serial = h->last_write_serial_;
+      base_phase = h->initial_phase_;
+    }
+    if (h->magic_ != LOG_MAGIC || h->initial_phase_ != base_phase || h->last_write_position_ != base_position ||
+        h->last_write_serial_ != base_serial || h->length_ < sizeof(LogHeader) || h->length_ > log_size_ - pos)
       break;
     if (h->length_ > bytes - skip) {  // more than is in the buffer
       size = ROUND_TO(skip + h->length_, SAFE_BLOCK_SIZE);
@@ -508,6 +528,10 @@ int Gen::recover_log() {
     if (memcmp(hash, h->hash_, BLAKE3_OUT_LEN)) break;  // the write was interrupted
     uint64_t len = h->size_ ? h->size_ : ROUND_TO((uint64_t)h->length_, ATOMIC_WRITE_SIZE);
     if (len < h->length_ || len % ATOMIC_WRITE_SIZE) break;
+    if (h->first_serial_ > committed_write_serial_) break;  // the record before this one was lost
+    first = false;
+    pos += len;
+    if (h->write_serial_ <= committed_write_serial_) continue;  // all are in the index on disk
     set_committed(h->write_position_, h->write_serial_, h->final_phase_);
     for (uint8_t *b = (uint8_t *)(h + 1), *end = (uint8_t *)h + h->length_; b + sizeof(LogEntry) <= end;) {
       LogEntry *e = (LogEntry *)b;
@@ -515,7 +539,6 @@ int Gen::recover_log() {
       commit_log_entry(e);
       b += e->size();
     }
-    pos += len;
   }
   delete_aligned(buf);
   return ret;
@@ -834,6 +857,7 @@ int Gen::checkpoint() {
   if (!io_error_) {
     sync_part_ = 0;
     log_position_ = 0;
+    logged_serial_ = committed_write_serial_;
     snap_header();
     disk_total_ = snap_total_;
   }
@@ -940,6 +964,7 @@ void Gen::periodic_sync() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (io_error_ || !opened_) return;
   sync_upto(header_->write_serial_);
+  write_closed_log();
   sync_index(sync_part_ + 1, 1);  // write one more
 }
 
@@ -1100,7 +1125,8 @@ void Gen::write_buffer(int force_wrap) {
   if (parts > sync_part_) sync_index(parts);
   while (w.end_total_ - disk_total_ > data_size_ && !io_error_) sync_index(index_parts_);
   hdb()->io_pool_->add_job((void *(*)(void *))do_write_buffer, (void *)&w);
-  return;
+  write_closed_log();
+  if (submitted_ - log_begin_ >= std::min(hdb()->log_interval_, data_size_ / 8)) close_log_buffer();
 }
 
 static void add_log_header(WriteBuffer *b) {
@@ -1117,6 +1143,7 @@ static void add_log_header(WriteBuffer *b) {
   h->initial_phase_ = g->sync_header_->phase_;
   h->last_write_position_ = g->sync_header_->write_position_;
   h->last_write_serial_ = g->sync_header_->write_serial_;
+  h->first_serial_ = g->logged_serial_;
   uint32_t s = ROUND_TO(l, g->block_size());
   h->length_ = l;
   h->size_ = s;
@@ -1142,7 +1169,10 @@ static void *do_write_log_buffer(WriteBuffer *b) {
                   g->igen_, b->offset_, (int)len);
   }
   g->mutex_.lock();
-  if (!skip) g->log_position_ += len;
+  if (!skip) {
+    g->log_position_ += len;
+    g->logged_serial_ = b->committed_write_serial_;
+  }
   b->writing_ = 0;
   b->cur_ = b->start_ + sizeof(LogHeader);
   g->log_writing_ = 0;
@@ -1151,17 +1181,44 @@ static void *do_write_log_buffer(WriteBuffer *b) {
   return 0;
 }
 
-// The data for all of the entries must have been committed.
-void Gen::write_log_buffer() {
-  WriteBuffer &b = lbuf_[cur_log_];
-  assert(!b.writing_ && b.committed_write_serial_ <= committed_write_serial_);
-  b.writing_ = 1;
-  while (log_writing_) wait();  // in order
+// Set writing_ for the buffer first.  The data for all of the entries must have been committed.
+void Gen::submit_log(WriteBuffer &b) {
+  assert(b.writing_ && b.committed_write_serial_ <= committed_write_serial_);
+  while (log_writing_) wait();
   uint64_t len = ROUND_TO((uint64_t)(b.cur_ - b.start_), block_size());
   while (log_position_ + len > log_size_ && !io_error_) sync_index(index_parts_);
   log_writing_ = 1;
-  cur_log_ = (cur_log_ + 1) % LOG_BUFFERS;
   hdb()->io_pool_->add_job((void *(*)(void *))do_write_log_buffer, (void *)&b);
+}
+
+// The data for all of the entries must have been committed.
+void Gen::write_log_buffer() {
+  WriteBuffer &b = lbuf_[cur_log_], &other = lbuf_[!cur_log_];
+  assert(!b.writing_);
+  b.writing_ = 1;
+  write_closed_log();
+  while (other.writing_) wait();  // in order
+  submit_log(b);
+  cur_log_ = !cur_log_;
+  log_begin_ = submitted_;
+}
+
+// Start another log buffer though this one is not full, as otherwise with large values there would be much data which is
+// not in the log.  Some of the data for its entries may not have been written yet, so the buffer is only written later.
+void Gen::close_log_buffer() {
+  WriteBuffer &b = lbuf_[cur_log_];
+  if (b.writing_ || lbuf_[!cur_log_].writing_ || b.cur_ == b.start_ + sizeof(LogHeader)) return;  // try again later
+  b.writing_ = 1;
+  closed_log_ = cur_log_;
+  cur_log_ = !cur_log_;
+  log_begin_ = submitted_;
+}
+
+void Gen::write_closed_log() {
+  if (closed_log_ < 0 || lbuf_[closed_log_].committed_write_serial_ > committed_write_serial_) return;
+  WriteBuffer &b = lbuf_[closed_log_];
+  closed_log_ = -1;
+  submit_log(b);
 }
 
 // Changing a sector.  Readers which do not have the mutex load its state, the entries and then the state again, and use

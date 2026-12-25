@@ -184,6 +184,9 @@ class Gen {
   uint32_t cur_log_{0};
   uint32_t cur_write_{0};
   uint64_t log_position_{0};
+  int closed_log_{-1};         // the log buffer to write once the data for its entries is committed, see close_log_buffer()
+  uint64_t log_begin_{0};      // submitted_ as of when the current log buffer was started
+  uint64_t logged_serial_{0};  // following that of the last entry in the log
   std::unordered_map<int, int> pending_inserts_;  // uncommitted inserts (in the lookaside) by bucket
   std::atomic<bool> io_error_{false};             // sticky: a write to disk failed, no more are accepted
   bool opened_{false};
@@ -246,6 +249,8 @@ class Gen {
   HDB *hdb();
   uint64_t block_size() { return slice_->block_size_; }
   int sectors() { return (buckets_ + (BUCKETS_PER_SECTOR - 1)) / BUCKETS_PER_SECTOR; }
+  // The current log, for the entries since sync_header_.  The other is the previous log, for those from the header on disk
+  // up to there.  On opening the header is that on disk, so this is the previous log till recovery is done.
   int log_phase() { return header_->index_serial_ & 1; }
 
   void alloc_header();
@@ -268,6 +273,9 @@ class Gen {
   void free_index();
   void free_bufs();
   void write_log_buffer();
+  void submit_log(WriteBuffer &b);
+  void close_log_buffer();
+  void write_closed_log();
   void write_buffer(int force_wrap = 0);
   int compute_sizes(uint64_t asize, uint32_t data_per_index);
   void init_debug_log();
@@ -286,7 +294,7 @@ class Gen {
 
   int datasync();
   int recovery();
-  int recover_log();
+  int recover_log(int log);
   int recover_data();
   int save();
   void free();
