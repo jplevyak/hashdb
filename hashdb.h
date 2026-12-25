@@ -88,6 +88,20 @@ class HashDB {
   int write(uint64_t *key, int nkeys, const void *data, int len, SyncMode mode);
   int write(uint64_t key, const void *data, int len, SyncMode mode);
 
+  // Write a value which replaces all of those which there are for the key(s), otherwise as for write().  Another record
+  // which also has other keys keeps those.  Reads find the old value or the new one, and never neither.  After a crash
+  // there is also either the old one or the new one.  The exception is if there were several, for example from write():
+  // these may be removed one at a time, before or after the new one is written.  If the function for the value throws then
+  // nothing is changed.  Not for use with chain_collisions_, when it returns -1.
+  int replace(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback = nullptr,
+              SyncMode mode = SyncMode::Async);
+  int replace(uint64_t *key, int nkeys, const void *data, int len, WriteCallback callback = nullptr,
+              SyncMode mode = SyncMode::Async);
+  int replace(uint64_t key, const void *data, int len, WriteCallback callback = nullptr, SyncMode mode = SyncMode::Async);
+  int replace(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, SyncMode mode);
+  int replace(uint64_t *key, int nkeys, const void *data, int len, SyncMode mode);
+  int replace(uint64_t key, const void *data, int len, SyncMode mode);
+
   // Remove mapping for all keys of old_data, a result of HashDB::read, which must not have been changed.
   // Returns 0 on success, -1 on an error, including if read only.
   int remove(void *old_data, WriteCallback callback = nullptr, SyncMode mode = SyncMode::Async);

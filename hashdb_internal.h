@@ -161,9 +161,11 @@ struct Index {
 // read without a lock, so all of these are atomic, and the memory is not freed or used for anything else.
 struct LookasideNode {
   uint64_t key;
-  uint64_t index;  // an Index: normally next_ is 0, however, for removes, next_ == 1
+  // An Index: normally next_ is 0, however, for removes, next_ == 1.  Instead of the tag, tag_ is 1 for one which will
+  // take over the entry in the index of the record which it replaces, so that it does not need another.
+  uint64_t index;
   uint64_t data;   // a const Data *, in the write buffer, which is not reused while there is an entry.  Null for removes,
-                   // other than of the old position of a record which is being moved, for which it is the new one.
+                   // other than of a record which is being replaced, for which it is the new one.
   uint64_t next;   // number of the node, 0 at the end
 };
 
@@ -209,8 +211,9 @@ struct Data {
   uint32_t remove_ : 1;
   uint32_t phase_ : 1;
   uint32_t padding_ : 1;     // write_serial does not increment
-  uint32_t moved_ : 1;       // a copy of an older record, which is at chain_[].next_, see Gen::reserve_move()
-  uint32_t reserved2_ : 17;  // do not move these relative to each other
+  uint32_t moved_ : 1;       // a copy of the record which it replaces, see Gen::reserve_move()
+  uint32_t replaces_ : 1;    // the records at chain_[].next_, if any, for those keys
+  uint32_t reserved2_ : 16;  // do not move these relative to each other
   uint32_t nkeys_;
   uint8_t hash_[32];
   KeyChain chain_[1];

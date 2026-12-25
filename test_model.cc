@@ -301,6 +301,29 @@ static const std::vector<Test> tests = {
        if (f.n == 2 && r.load(MAGIC, orders.magic_load)) return r.load(RECORD, RELAXED) == 1;
        return (f.n == 1 || f.n == 2) && !passed;  // the old one
      }},
+    {"a value which is replaced while in the lookaside, and then written, is always found once",
+     [](Writer &w) {
+       init(w, 1, OTHER, EMPTY, KEY, 0, KEY);
+       w.init(MAGIC, 0);
+       w.init(RECORD, 0);
+       change(w, [&] { w.store(NEXT1, 2, orders.node_store); });  // the second is for the new one
+       w.store(RECORD, 1, RELAXED);
+       w.store(MAGIC, 1, orders.magic_store);
+       change(w, [&] {
+         w.store(ENTRY1, KEY, orders.entry_store);
+         set_head(w, 2);
+       });
+       change(w, [&] {
+         w.store(ENTRY1, MOVED, orders.entry_store);
+         set_head(w, 0);
+       });
+     },
+     [](Reader &r, const Writer &w) {
+       Found f = find(r, w);
+       if (f.moved) return f.moved == 1 && !f.n;
+       if (f.n == 2 && r.load(MAGIC, orders.magic_load)) return r.load(RECORD, RELAXED) == 1;
+       return f.n == 1 || f.n == 2;  // the old one
+     }},
     {"a write buffer is not reused while a record is being read from it",
      [](Writer &w) {
        init(w, 1, OTHER, EMPTY, KEY);

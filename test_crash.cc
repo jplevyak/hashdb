@@ -2,6 +2,7 @@
 // the sectors written since the last sync are reverted.  Then the database is opened and must have
 //   - every write which was durable (unless since overwritten), and no remove which was durable undone
 //   - every value which was moved, exactly once
+//   - for a key which is replaced one value, not older than the last which was durable
 //   - only values which were written, at most once, and none which were already found to be lost
 // This is repeated on the same database, with several databases in parallel, half of which are on an emulated drive
 // with 4KB sectors (and occasionally moved to one with 512 byte sectors).
@@ -175,6 +176,13 @@ struct Shared {
   uint32_t length[MAX];
   uint64_t position[MAX];
   uint8_t state[MAX];
+  // Keys which are replaced, and the value of each is a version of it.
+  static const int REPLACED = 40;
+  struct {
+    std::atomic<uint32_t> last, durable, started;  // none older than the first may be found, durable is 0 for none
+    std::atomic<uint32_t> least;                   // as of when it was opened
+    std::atomic<uint64_t> position;                // of the durable one, which may have been overwritten since
+  } replaced[REPLACED];
 };
 static Shared *shared;
 
@@ -238,6 +246,7 @@ struct Done {
   int key;
   KeyState state;
   uint64_t position;  // of the copy if it was moved, otherwise 0
+  uint32_t version;   // if not 0 then this is for one of those which are replaced
 };
 static std::vector<Done> done;
 static size_t durable;
@@ -245,6 +254,13 @@ static size_t durable;
 static void now_durable(size_t before) {
   for (; durable < before; durable++) {
     auto &d = done[durable];
+    if (d.version) {
+      auto &r = shared->replaced[d.key];
+      if (d.version < r.durable) continue;
+      r.durable = d.version;
+      r.position = d.position;
+      continue;
+    }
     if (shared->state[d.key] < d.state) shared->state[d.key] = d.state;
     if (shared->position[d.key] < d.position) shared->position[d.key] = d.position;
   }
@@ -252,7 +268,7 @@ static void now_durable(size_t before) {
 
 static void complete(int k, KeyState s, bool is_durable, size_t before, uint64_t position = 0) {
   std::lock_guard<std::mutex> lock(done_mutex);
-  done.push_back({k, s, position});
+  done.push_back({k, s, position, 0});
   if (!is_durable) return;
   shared->state[k] = s;
   now_durable(before);
@@ -263,7 +279,7 @@ static void complete(int k, KeyState s, bool is_durable, size_t before, uint64_t
 static int sync_interval = 10;
 static bool same_size = false;
 static std::atomic<long> batch_reads, moves;
-static int move_interval = 0;
+static int move_interval = 0, replace_interval = 0;
 
 static void read_many(HashDB *db, std::mt19937_64 &rng) {
   int n = shared->nkeys;
@@ -293,10 +309,13 @@ static void read_many(HashDB *db, std::mt19937_64 &rng) {
 }
 
 // Write a record again, while others may be moving or removing it.
-static void move(HashDB *db, int k) {
+static uint64_t replaced_key(int i);
+
+static void move(HashDB *db, int k) {  // < 0 for one of those which are replaced
   Gen *g = ((HDB *)db)->slice_[0]->gen_[0].get();
   std::vector<DataRead> reads;
-  g->begin_read(key_of(k), reads);
+  const bool replaced = k < 0;
+  g->begin_read(replaced ? replaced_key(-1 - k) : key_of(k), reads);
   for (auto &r : reads) {
     if (!r.from_disk) {
       if (r.data && r.data != BAD_DATA) delete_aligned(r.data);
@@ -309,8 +328,66 @@ static void move(HashDB *db, int k) {
     int res = g->relocate(r);
     delete_aligned(d);
     CHECK(res >= 0, "move key %d", k);
-    if (!res) complete(k, DURABLE, false, 0, position);
+    if (!res && !replaced) complete(k, DURABLE, false, 0, position);
     moves += !res;
+  }
+}
+
+static uint64_t replaced_key(int i) { return (i + 1) * 0xD6E8FEB86659FD93ull; }
+
+static uint32_t version_length(int i, uint32_t v) { return 4 + (i * 31 + v) * 7919 % (v % 8 ? 600 : 6000); }
+
+// Returns 0 if the value is not one of these.
+static uint32_t version_of(int i, const HashDB::Extent &e) {
+  uint32_t v;
+  if (e.len < sizeof(v)) return 0;
+  memcpy(&v, e.data, sizeof(v));
+  if (e.len != version_length(i, v)) return 0;
+  for (uint32_t x = sizeof(v); x < e.len; x++)
+    if (((uint8_t *)e.data)[x] != (uint8_t)(v + x)) return 0;
+  return v;
+}
+
+static void check_version(HashDB *db, int i) {
+  auto &r = shared->replaced[i];
+  uint32_t last = r.last;
+  Hits hits;
+  CHECK(db->read(replaced_key(i), hits) >= 0 && hits.size() <= 1, "%zu values", hits.size());
+  for (auto &h : hits) {
+    uint32_t v = version_of(i, h);
+    CHECK(v >= last && v <= r.started, "replaced key %d has version %u after %u", i, v, last);
+    db->free_chunk(h.data);
+  }
+}
+
+static std::mutex replace_mutex[Shared::REPLACED];  // one version of a key at a time
+
+static void replace(HashDB *db, int i, Mode mode) {
+  std::lock_guard<std::mutex> lock(replace_mutex[i]);
+  auto &r = shared->replaced[i];
+  size_t before;
+  {
+    std::lock_guard<std::mutex> lock(done_mutex);
+    before = done.size();
+  }
+  uint32_t v = ++r.started, len = version_length(i, v);
+  std::vector<uint8_t> value(len);
+  for (uint32_t x = 0; x < len; x++) value[x] = v + x;
+  memcpy(value.data(), &v, sizeof(v));
+  uint64_t position = shared->total += size_to_length(length_to_size(len + 92));
+  if (db->replace(replaced_key(i), value.data(), len, mode)) {
+    CHECK(!((HDB *)db)->slice_[0]->gen_[0]->io_error_, "io error");
+    return;  // no space in the index
+  }
+  r.last = v;
+  std::lock_guard<std::mutex> done_lock(done_mutex);
+  done.push_back({i, DURABLE, position, v});
+  if (mode != Mode::Async) {
+    now_durable(before);
+    if (v > r.durable) {
+      r.durable = v;
+      r.position = position;
+    }
   }
 }
 
@@ -325,9 +402,17 @@ static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
     }
     int m = rng() % (2 * sync_interval);
     if (rng() % 20 == 0) read_many(db, rng);
+    if (move_interval && replace_interval && rng() % 4 == 0) move(db, -1 - rng() % Shared::REPLACED);
     if (move_interval && rng() % move_interval == 0 && shared->nkeys)
       move(db, rng() % 2 ? rng() % shared->nkeys : std::max<int>(0, shared->nkeys - 1 - rng() % 100));
     Mode mode = m == 0 ? Mode::Flush : m == 1 ? Mode::Sync : Mode::Async;
+    if (replace_interval && rng() % replace_interval == 0) {
+      int i = rng() % Shared::REPLACED;
+      check_version(db, i);
+      replace(db, i, mode);
+      check_version(db, i);
+      continue;
+    }
     if (mine.size() && rng() % 4 == 0) {
       size_t i = rng() % mine.size();
       int k = mine[i];
@@ -382,6 +467,7 @@ static void workload(const Config &c, uint64_t seed) {
   sync_interval = rng() % 2 ? 10 : 100000;
   same_size = rng() % 3 == 0;
   move_interval = rng() % 3 * 4;
+  replace_interval = rng() % 3 * 3;
   // sometimes fail during recovery
   long n = rng() % 4 ? rng() % 200 : rng() % 6;
   {
@@ -446,6 +532,22 @@ static void verify(const Config &c, bool clean) {
             (int)shared->nkeys, shared->total - shared->position[k]);
       s = GONE;
     }
+  }
+  for (int i = 0; i < Shared::REPLACED; i++) {
+    auto &r = shared->replaced[i];
+    Hits hits;
+    CHECK(db->read(replaced_key(i), hits) >= 0 && hits.size() <= 1, "replaced key %d has %zu values", i, hits.size());
+    uint32_t v = 0;
+    if (hits.size()) {
+      v = version_of(i, hits[0]);
+      CHECK(v && v >= r.durable && v >= r.least && v <= r.started, "replaced key %d has version %u, %u was durable", i, v, +r.durable);
+      db->free_chunk(hits[0].data);
+      shared->checked++;
+    } else {
+      CHECK(!r.durable || shared->total - r.position > keep, "replaced key %d lost, version %u", i, +r.durable);
+    }
+    r.durable = v;
+    r.least = r.last = v ? v : r.started + 1;  // one which was lost must not be found later
   }
   if (clean) CHECK(!db->close(), "close");
   _exit(0);

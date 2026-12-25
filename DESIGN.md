@@ -100,6 +100,8 @@ Writes which were lost may have partly overwritten older data. After an unclean 
 
 `Gen::relocate()` writes a record again so that it is not overwritten. Only tests use this so far, see `RETENTION.md`. The copy has `moved_` set, and `next_` is the old position for each key, so on committing it the entry in the index is changed from the one to the other. Until the copy is complete lookups find the old record. `remove()` of data which was read before the move looks for the copy.
 
+`replace()` works in the same way, with `replaces_` set and a new value instead of a copy (`moved_` is only set for a copy). See `replace_value()`.
+
 ## Performance Analysis
 
 ### Read Performance

@@ -1,6 +1,6 @@
 # Keeping data: database and cache modes
 
-Status: steps 1 and 2 are done, the rest is a proposal. Nothing moves records yet, other than tests.
+Status: steps 1 to 3 are done, the rest is a proposal. Nothing moves records yet, other than tests.
 
 ## Summary
 
@@ -17,7 +17,7 @@ Both need the same thing, which is to move a record safely. The proposal is to b
 |---|---|---|
 | 1 | **Done:** sync the data before the index which refers to it. This fixed a bug. | Small |
 | 2 | **Done:** `relocate()`, and `remove()` of a record which has moved | Medium |
-| 3 | `replace()`, to write a key without keeping the old value | Small, after step 2 |
+| 3 | **Done:** `replace()`, to write a key without keeping the old value | Small, after step 2 |
 | 4 | Cache mode | Small, after step 2 |
 | 5 | Database mode | Large |
 
@@ -82,7 +82,19 @@ A copy gets a new hash. So the hash of the original must be checked first, whate
 
 Writing a key again does not replace its value: `read()` returns both. Today the old ones are eventually overwritten. With either mode they might not be, as a database copies them and a cache refreshes everything a read returns.
 
-So there should be a `replace(key, value)` which removes the others in the same record. It uses the same `next_` as a move, with one difference: entries in the index only have a 16 bit tag, and can be for another key. Before removing one its record has to be read to check the key. So replacing a value on disk costs a read, and one with several old values needs to refer to all of them.
+So there is now `replace(key, value)`, which removes the others. **In the new modes `write()` is to do the same**, and adding another value will need to be asked for. That comes with the modes.
+
+It uses the same `next_` as a move, so a single record removes the old value and adds the new one. Reads find one or the other, as does recovery.
+
+- **Comparing the key.** Entries in the index only have a 16 bit tag, and can be for another key. Before replacing one the start of its record is read to check the key. So replacing a value on disk costs a read of 4KB, and one in a write buffer costs none.
+- **One at a time.** There is a mutex for replaces of the same key, held till the new value can be read. Others may move or remove the old value meanwhile, so what was found is checked again with `Gen::mutex_`, and if it has changed then it starts again.
+- **Only for its own keys.** If the old record also has other keys then it is still used for those.
+- **In place.** The new value takes over the entry in the index, so this works if the sector is full.
+- **Often the same key.** Lookups go through a list of what is in the write buffers. After 11 replaces of a key while in these, the next waits for them to be written.
+
+If a key has several values then one record can not replace all of them, as it only refers to one for each key. The others are removed first, one at a time. After a crash some of these may be gone, but never all.
+
+With several slices the new value is written to the slice which has the old one. If a single `replace()` is of several keys, with old values in different slices, then the new value is made durable before those in the other slices are removed. Until then reads find both.
 
 ## Step 4: cache mode
 
@@ -188,6 +200,5 @@ When evacuation does not keep up, writes wait for it. To avoid long stops it sho
 
 ## Questions
 
-1. Should `replace()` be the default for `write()` in the new modes? Several values for a key is a feature now, but few databases or caches want it.
-2. Is 80% the right limit for a database? It costs up to 5 bytes for each one written.
-3. Should it be possible to change a cache into a database? Nothing is lost by doing so if it is below the limit. The other direction should not be allowed.
+1. Is 80% the right limit for a database? It costs up to 5 bytes for each one written.
+2. Should it be possible to change a cache into a database? Nothing is lost by doing so if it is below the limit. The other direction should not be allowed.

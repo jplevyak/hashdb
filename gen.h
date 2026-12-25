@@ -44,12 +44,14 @@ struct alignas(64) BufferPins {
 // The entries found for a key.  Those in the lookaside are first, and for these data is the record in the write buffer,
 // which is not reused until this is destroyed.
 struct FoundIndexes {
-  // There is space in the index for all of those in the lookaside.
-  static const int MAX = 2 * (ELEMENTS_PER_BUCKET + FREELIST_SIZE);
+  // Those in the index, and in the lookaside: there is space in the index for these, other than the ones which replace
+  // others.
+  static const int MAX_INDEX = ELEMENTS_PER_BUCKET + FREELIST_SIZE, MAX_REPLACING = 12;
+  static const int MAX = 2 * MAX_INDEX + MAX_REPLACING;
   int n{0};
   Index index[MAX];
   const Data *data[MAX];
-  const Data *moved_to[MAX];  // for one on disk which is being moved, the copy, see drop_moving()
+  const Data *moved_to[MAX];  // for one which is being replaced, the new one, see drop_moving()
   bool moving{false};         // there are any of these
   uint64_t committed;  // Gen::committed_ for these
   std::atomic<uint32_t> *pin[WRITE_BUFFERS]{};
@@ -68,6 +70,13 @@ struct FoundIndexes {
     if (moved) moving = true;
     data[n++] = d;
   }
+  void replace(const Index &old, const Data *d) {
+    for (int i = 0; i < n; i++)
+      if (index[i].offset_ == old.offset_ && index[i].phase_ == old.phase_) {
+        moved_to[i] = d;
+        moving = true;
+      }
+  }
   void unpin() {
     for (auto &p : pin)
       if (p) {
@@ -82,6 +91,13 @@ struct Reservation {
   WriteBuffer *buffer;
   Data *data;
   uint64_t serial;  // following that of the record
+};
+
+// The current values of a key, see Gen::find_values().
+struct FoundValue {
+  Index index;
+  bool same_key;  // otherwise only the tag is the same
+  bool in_buffer;
 };
 
 #define SECTOR_CHANGE (1ull << 32)
@@ -260,6 +276,18 @@ class Gen {
   void complete_move(const DataRead &from, const Reservation &r);
   bool in_use(uint64_t key, const Index &i);
   Data *find_moved(const Data *d);
+  void wait_for_replacement(uint64_t key);
+  int remove_keys(uint64_t *key, int nkeys, Index old, bool check, Reservation *r);
+  // Replacing values.  First find what there is now, which reads from disk to compare the key.  Returns -1 on an error.
+  int find_values(uint64_t key, std::vector<FoundValue> &found);
+  template <typename F>
+  bool foreach_value(uint64_t key, F &&f);
+  int read_key(const Index &i, uint64_t key);
+  // Then write the new one, given what was found for each key.  Returns 1 if that has changed, or there are several for a
+  // key.  With the lock, and then complete_value() without, as for writes.
+  int reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vector<std::vector<FoundValue>> &found,
+                      Reservation *r);
+  void complete_value(const Reservation &r, const void *data, uint64_t len);
   void complete(const Reservation &r);
   Data *read_data(const Index *i);
   DataRead begin_read(const Index *i);
@@ -285,7 +313,7 @@ class Gen {
   void begin_read(uint64_t key, std::vector<DataRead> &reads);
   bool might_exist(uint64_t key);
   Data *end_read(DataRead &r, bool ok);
-  WriteBuffer *get_buffer(int nkeys, uint64_t data_len, int log_entries = 1);
+  WriteBuffer *get_buffer(uint64_t log_bytes, uint64_t data_len);
 
   IndexShard &sector_shard(int s) { return shard_[s % INDEX_LOCKS]; }
   IndexShard &key_shard(uint64_t key) { return sector_shard(key_to_sector(key)); }
@@ -325,7 +353,7 @@ class Gen {
   void init_sector(int s);
   int delete_bucket_element(int e, int b);
   int delete_overflow_element(int e, int p, int b);
-  void reserve_log_space(int nkeys, int entries = 1);
+  void reserve_log_space(uint64_t l);
   void insert_log(uint64_t *key, int nkeys, Index *i);
   int key_to_bucket(uint64_t key) { return ((uint32_t)key) % buckets_; }
   int sector_has_space(int s);
@@ -408,12 +436,14 @@ inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
           moved_to[nremoved] = d;
           removed[nremoved++] = i;
         } else {
-          if (found.n == FoundIndexes::MAX / 2) return false;
+          if (found.n == FoundIndexes::MAX - FoundIndexes::MAX_INDEX) return false;
           found.add(i, d);
         }
       }
       n = load_acquire(node.next);
     }
+    for (int r = 0; r < nremoved; r++)  // those which are replaced while in the write buffers
+      if (moved_to[r]) found.replace(removed[r], moved_to[r]);
     const int first = bucket_to_first_element(b);
     const Index i0 = load(first), i1 = load(first + 1);  // these have the head of the overflow list
     check(i0);

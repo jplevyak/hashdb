@@ -14,7 +14,7 @@ A persistent key-value store for C++, for 64-bit keys and values of up to about 
 `hashdb` differs from most key-value stores in ways that matter:
 
 - **When it is full, new values overwrite the oldest ones.** This is not an error. The size must be large enough for everything you want to keep, or your application must be able to lose old values, like a cache.
-- **Writing a key again adds a value, it does not replace the old one.** `read()` returns all the values for a key, in no particular order. To replace a value, `remove()` the old one.
+- **Writing a key again adds a value, it does not replace the old one.** `read()` returns all the values for a key, in no particular order. To replace a value use `replace()`.
 - **Keys are not hashed.** The low 32 bits select the place in the index and the high 16 bits are compared before reading from disk, so keys should be well distributed, such as the output of a hash function.
 - **`slice()` exits the process** if a path can not be opened.
 
@@ -114,7 +114,8 @@ If writing to disk fails, `Async` writes which have already returned may be lost
     for (auto &hit : hits) db->free_chunk(hit.data);
   });
   ```
-- **Callbacks:** `read()`, `write()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` must stay valid until then.
+- **Replacing a value:** `replace(key, data, len)` removes any other values for the key. Reads find the old value or the new one, also after a crash. If the old value is on disk this first reads the start of it.
+- **Callbacks:** `read()`, `write()`, `replace()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` or `replace()` must stay valid until then.
 - **Building a value in place:** `write()` accepts a function which fills in the buffer, avoiding a copy.
 - **Clearing the database:** `reinitialize()`. If this is interrupted by a crash then either everything is cleared, or nothing.
 - **Checking the database:** `verify()` reads every value, and prints a line for each. It is slow.

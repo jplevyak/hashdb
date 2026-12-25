@@ -696,11 +696,11 @@ int Gen::sync_upto(uint64_t serial, int wait_msec) {
   return io_error_ ? -1 : 0;
 }
 
-WriteBuffer *Gen::get_buffer(int nkeys, uint64_t l, int log_entries) {
+WriteBuffer *Gen::get_buffer(uint64_t log_bytes, uint64_t l) {
   if (l > hdb()->write_buffer_size_) return 0;
-  if (sizeof(LogHeader) + log_entries * log_entry_size(nkeys) >= log_buffer_size_) return 0;  // too many keys
+  if (sizeof(LogHeader) + log_bytes >= log_buffer_size_) return 0;  // too many keys
 Lagain:
-  reserve_log_space(nkeys, log_entries);
+  reserve_log_space(log_bytes);
   WriteBuffer *b = &wbuf_[cur_write_];
   if (b->writing_) {
     wait_for_write_to_complete(b);
@@ -1254,11 +1254,11 @@ void Gen::commit_data(Data *d, int recovery) {
         if (!recovery) delete_lookaside(d->chain_[i].key_, &index);
       } else if (recovery || delete_lookaside(d->chain_[i].key_, &index))
         delete_key(d->chain_[i].key_, index.phase_, index.size_, index.offset_);
-    } else if (d->moved_) {
+    } else if (d->replaces_ && d->chain_[i].next_.size_) {
       const uint64_t key = d->chain_[i].key_;
       const Index old = d->chain_[i].next_;
       Index index(d->offset_, 0, d->size_, 0, d->phase_), removed(old.offset_, 0, old.size_, 1, old.phase_);
-      // If not then the copy has been removed.
+      // If not then the new one has been removed.
       bool used = recovery || delete_lookaside(key, &index);
       if (!recovery) delete_lookaside(key, &removed);
       int e = find_key(key, old.phase_, old.size_, old.offset_);
@@ -1321,7 +1321,7 @@ void Gen::discard_buffer(uint8_t *start, uint8_t *end) {
     for (uint32_t i = 0; i < d->nkeys_; i++) {
       SectorWriter w(this, key_to_sector(d->chain_[i].key_));
       delete_lookaside(d->chain_[i].key_, &index);
-      if (d->moved_) {  // the old one is used again
+      if (d->replaces_ && d->chain_[i].next_.size_) {  // the old one is used again
         const Index &old = d->chain_[i].next_;
         Index removed(old.offset_, 0, old.size_, 1, old.phase_);
         delete_lookaside(d->chain_[i].key_, &removed);
@@ -1453,9 +1453,8 @@ Ldeleted:
   return;
 }
 
-// Together, so that all of the entries are in the same record in the log.
-void Gen::reserve_log_space(int nkeys, int entries) {
-  int l = entries * log_entry_size(nkeys);
+// All of the entries for a record are in the same record in the log.
+void Gen::reserve_log_space(uint64_t l) {
 Lagain:
   WriteBuffer *b = &lbuf_[cur_log_];
   if (b->writing_) {
@@ -1550,7 +1549,7 @@ void Gen::insert_lookaside(uint64_t key, Index *i, const Data *d) {
     while (lookaside_[last].next) last = lookaside_[last].next;
     store_release(lookaside_[last].next, n);
   }
-  if (!i->next_ && !d->moved_) pending_inserts_[key_to_bucket(key)]++;  // one which is moved uses the same entry
+  if (!i->next_ && !i->tag_) pending_inserts_[key_to_bucket(key)]++;
   debug_log_it(key, i, DEBUG_LOG_INSERT_LA);
 }
 
@@ -1564,7 +1563,7 @@ int Gen::delete_lookaside(uint64_t key, Index *i) {
     if (lookaside_[n].key == key && l.offset_ == i->offset_ && l.next_ == i->next_ && l.phase_ == i->phase_) break;
   }
   int r = n != 0;
-  bool pending = r && !i->next_ && !((const Data *)lookaside_[n].data)->moved_;
+  bool pending = r && !i->next_ && !std::bit_cast<Index>(lookaside_[n].index).tag_;
   if (r) {
     uint64_t next = lookaside_[n].next;
     if (last)
@@ -1608,14 +1607,14 @@ int Gen::reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r) {
   if (io_error_ || hdb()->read_only_) return -1;
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(std::max<uint64_t>(value_len, sizeof(Index)) + hsize);  // see cancel()
-  WriteBuffer *b = get_buffer(nkeys, size_to_length(size));
+  WriteBuffer *b = get_buffer(log_entry_size(nkeys), size_to_length(size));
   debug_log_it(*key, 0, DEBUG_LOG_WRITE);
   if (!b) return -1;
   if (io_error_) return -1;  // may have failed while waiting for the buffer
   if (check_index_space(key, nkeys)) return -1;
   Data *d = add_record(this, b, key, nkeys, size);
   if (hdb()->chain_collisions_) chain_keys_for_write(d);
-  Index index(d->offset_, KEY2TAG(*key), d->size_, 0, d->phase_);
+  Index index(d->offset_, 0, d->size_, 0, d->phase_);
   insert_log(key, nkeys, &index);
   for (int i = 0; i < nkeys; i++) {
     SectorWriter w(this, key_to_sector(key[i]));
@@ -1669,6 +1668,9 @@ void Gen::find_locked(uint64_t key, FoundIndexes &found) {
   lookaside([&](const Index &i, const Data *d) {
     if (!i.next_) found.add(i, d);
   });
+  lookaside([&](const Index &i, const Data *d) {
+    if (i.next_ && d) found.replace(i, d);
+  });
   auto check = [&](const Index &i) {
     if (i.tag_ != tag || !i.size_) return;
     bool removed = false;
@@ -1700,8 +1702,8 @@ void Gen::drop_incomplete(FoundIndexes &found) {
   found.n = n;
 }
 
-// Of a record which is being moved use exactly one of the two: the old one if the copy is incomplete.  This is checked
-// once for both, as it may be completed meanwhile.  If the copy was not found then it has been removed.
+// Of a record which is being moved or replaced use exactly one of the two: the old one if the new one is incomplete.  This
+// is checked once for both, as it may be completed meanwhile.  If the new one was not found then it has been removed.
 void Gen::drop_moving(FoundIndexes &found) {
   bool drop[FoundIndexes::MAX] = {};
   for (int i = 0; i < found.n; i++) {
@@ -1736,7 +1738,7 @@ int Gen::reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r, bool
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
   uint32_t size = length_to_size(hsize + sizeof(Index));
   uint64_t l = size_to_length(size);
-  WriteBuffer *b = get_buffer(nkeys, l);
+  WriteBuffer *b = get_buffer(log_entry_size(nkeys), l);
   if (!b || io_error_) return -1;
   if (check && std::none_of(key, key + nkeys, [&](uint64_t k) { return in_use(k, *i); })) return 1;
   Data *d = add_record(this, b, key, nkeys, size);
@@ -1764,7 +1766,7 @@ bool Gen::in_use(uint64_t key, const Index &i) {
 int Gen::reserve_move(const DataRead &from, Reservation *r) {
   const Data *d = (const Data *)from.buf;
   if (io_error_ || hdb()->read_only_ || hdb()->chain_collisions_) return -1;
-  WriteBuffer *b = get_buffer(d->nkeys_, size_to_length(d->size_), 2);
+  WriteBuffer *b = get_buffer(2 * log_entry_size(d->nkeys_), size_to_length(d->size_));
   if (!b || io_error_) return -1;
   // The lock is not released from here on.  The old record is used until the copy is complete, so it must not be
   // overwritten by the end of this buffer or the next, which may be submitted before then.  Each may be followed by
@@ -1781,10 +1783,10 @@ int Gen::reserve_move(const DataRead &from, Reservation *r) {
   uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (keys.size() - 1) * sizeof(KeyChain);
   Data *n = add_record(this, b, keys.data(), keys.size(), length_to_size(d->length_ + hsize));
   assert(n->size_ <= d->size_);
-  n->moved_ = 1;
+  n->moved_ = n->replaces_ = 1;
   for (uint32_t i = 0; i < n->nkeys_; i++)
     n->chain_[i].next_ = Index(d->offset_, KEY2TAG(keys[i]), d->size_, 0, d->phase_);
-  Index index(n->offset_, KEY2TAG(keys[0]), n->size_, 0, n->phase_), removed(d->offset_, 0, d->size_, 1, d->phase_);
+  Index index(n->offset_, 1, n->size_, 0, n->phase_), removed(d->offset_, 0, d->size_, 1, d->phase_);
   insert_log(keys.data(), keys.size(), &removed);
   insert_log(keys.data(), keys.size(), &index);
   for (uint64_t key : keys) {
@@ -1796,13 +1798,18 @@ int Gen::reserve_move(const DataRead &from, Reservation *r) {
   return 0;
 }
 
-void Gen::complete_move(const DataRead &from, const Reservation &r) {
-  Data *d = (Data *)from.buf, *n = r.data;
-  uint8_t *target = (uint8_t *)DATA_TO_PTR(n), *end = (uint8_t *)n + size_to_length(n->size_);
-  n->length_ = d->length_;
-  memcpy(target, DATA_TO_PTR(d), d->length_);
-  memset(target + d->length_, 0, end - (target + d->length_));
+void Gen::complete_value(const Reservation &r, const void *data, uint64_t len) {
+  Data *d = r.data;
+  uint8_t *target = (uint8_t *)DATA_TO_PTR(d), *end = (uint8_t *)d + size_to_length(d->size_);
+  d->length_ = len;
+  if (len) memcpy(target, data, len);
+  memset(target + len, 0, end - (target + len));
   complete(r);
+}
+
+void Gen::complete_move(const DataRead &from, const Reservation &r) {
+  const Data *d = (const Data *)from.buf;
+  complete_value(r, DATA_TO_PTR(d), d->length_);
 }
 
 int Gen::relocate(const DataRead &from) {
@@ -1822,6 +1829,22 @@ int Gen::relocate(const DataRead &from) {
   return 0;
 }
 
+// Until the new record is complete reads find the old one, so wait for any which there are now.
+void Gen::wait_for_replacement(uint64_t key) {
+  auto incomplete = [&] {
+    std::lock_guard<std::mutex> lock(key_shard(key).mutex);
+    for (uint64_t n = sector_state_[key_to_sector(key)].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE; n;
+         n = lookaside_[n].next) {
+      const Data *d = (const Data *)lookaside_[n].data;
+      if (lookaside_[n].key == key && !std::bit_cast<Index>(lookaside_[n].index).next_ &&
+          __atomic_load_n(&d->magic_, __ATOMIC_ACQUIRE) != DATA_MAGIC && d->replaces_)
+        return true;
+    }
+    return false;
+  };
+  while (incomplete()) std::this_thread::yield();
+}
+
 // The copy of a record which has been moved, to be freed by the caller, or null.  If there are several copies of the
 // same value for the same keys then it does not matter which.
 Data *Gen::find_moved(const Data *d) {
@@ -1829,18 +1852,7 @@ Data *Gen::find_moved(const Data *d) {
   for (uint32_t i = 0; i < d->nkeys_; i++) keys.insert(d->chain_[i].key_);
   Data *found = nullptr;
   for (uint64_t key : keys) {
-    // Until a copy is complete reads find the old one.
-    auto incomplete = [&] {
-      std::lock_guard<std::mutex> lock(mutex_);
-      for (uint64_t n = sector_state_[key_to_sector(key)].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE; n;
-           n = lookaside_[n].next) {
-        const Data *l = (const Data *)lookaside_[n].data;
-        if (lookaside_[n].key == key && l && l->moved_ && __atomic_load_n(&l->magic_, __ATOMIC_ACQUIRE) != DATA_MAGIC)
-          return true;
-      }
-      return false;
-    };
-    while (incomplete()) std::this_thread::yield();
+    wait_for_replacement(key);
     std::vector<HashDB::Extent> hits;
     read(key, hits);
     for (auto &hit : hits) {
@@ -1857,40 +1869,191 @@ Data *Gen::find_moved(const Data *d) {
   return found;
 }
 
+// Write a remove of the record at a position for some of its keys, to be completed.  As for reserve_remove().
+int Gen::remove_keys(uint64_t *key, int nkeys, Index old, bool check, Reservation *r) {
+  Index removed(old.offset_, 0, old.size_, 1, old.phase_), index(old.offset_, 0, old.size_, 0, old.phase_);
+  std::lock_guard<std::mutex> lock(mutex_);
+  int res = reserve_remove(key, nkeys, &removed, r, check);
+  if (res) return res;
+  for (int i = 0; i < nkeys; i++) {
+    // If it is being replaced for this key then the entry in the index is for the new one.
+    if (!hdb()->chain_collisions_ && !in_use(key[i], index)) continue;
+    SectorWriter w(this, key_to_sector(key[i]));
+    if (!delete_lookaside(key[i], &index)) insert_lookaside(key[i], &removed, nullptr);
+  }
+  insert_log(key, nkeys, &removed);
+  return 0;
+}
+
 int Gen::remove(const Data *d, HashDB::SyncMode mode) {
   Reservation r;
   Data *moved = nullptr;
   bool check = !hdb()->chain_collisions_;  // there are never copies
   while (true) {
     const Data *from = moved ? moved : d;
-    Index removed(from->offset_, 0, from->size_, 1, from->phase_), index(from->offset_, 0, from->size_, 0, from->phase_);
     std::vector<uint64_t> keys(from->nkeys_);
     for (uint32_t i = 0; i < from->nkeys_; i++) keys[i] = from->chain_[i].key_;
-    int res;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      res = reserve_remove(keys.data(), keys.size(), &removed, &r, check);
-      if (!res) {
-        for (uint64_t key : keys) {
-          SectorWriter w(this, key_to_sector(key));
-          if (!delete_lookaside(key, &index)) insert_lookaside(key, &removed, nullptr);
-        }
-        insert_log(keys.data(), keys.size(), &removed);
-      }
-    }
+    int res = remove_keys(keys.data(), keys.size(), Index(from->offset_, 0, from->size_, 0, from->phase_), check, &r);
     delete_aligned(moved);
     moved = nullptr;
     if (res < 0) return -1;
     if (!res) break;
-    // It was moved since it was read.  If there is no copy then it has been removed or overwritten.  Write a record for it
-    // even so, as with a SyncMode the caller expects that it was removed durably.
+    // It was moved since it was read.  If there is no copy then it has been removed, replaced or overwritten.  Write a
+    // record for it even so, as with a SyncMode the caller expects that it was removed durably.
     moved = find_moved(d);
     if (!moved) check = false;
   }
   complete(r);
+  if (!hdb()->chain_collisions_)
+    for (uint32_t i = 0; i < d->nkeys_ && d->nkeys_ > 1; i++) wait_for_replacement(d->chain_[i].key_);
   if (mode == HashDB::SyncMode::Async) return 0;
   std::lock_guard<std::mutex> lock(mutex_);
   return sync_upto(r.serial, mode == HashDB::SyncMode::Sync ? hdb()->sync_wait_msec_ : 0);
+}
+
+// Call with the index, and data if in a write buffer, of the current values, including those which only have the same tag.
+// Needs the lock or the mutex of the shard.  Returns false if one is being moved, so there will soon be another.
+// Writes which have not returned are not included, so are as if after this.
+template <typename F>
+bool Gen::foreach_value(uint64_t key, F &&f) {
+  const int b = key_to_bucket(key);
+  const uint64_t nodes = sector_state_[bucket_to_sector(b)].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE;
+  auto removed = [&](const Index &i) {
+    for (uint64_t n = nodes; n; n = lookaside_[n].next) {
+      const Index l = std::bit_cast<Index>(lookaside_[n].index);
+      if (lookaside_[n].key == key && l.next_ && l.offset_ == i.offset_ && l.phase_ == i.phase_) return true;
+    }
+    return false;
+  };
+  auto check = [&](const Index &i) {
+    if (i.tag_ == KEY2TAG(key) && i.size_ && !removed(i)) f(i, nullptr);
+  };
+  foreach_contiguous_element(this, e, b, tmp) check(*index(e));
+  foreach_overflow_element(this, e, b, tmp) check(*index(e));
+  for (uint64_t n = nodes; n; n = lookaside_[n].next) {
+    const Index l = std::bit_cast<Index>(lookaside_[n].index);
+    const Data *d = (const Data *)lookaside_[n].data;
+    if (lookaside_[n].key != key || l.next_) continue;
+    if (__atomic_load_n(&d->magic_, __ATOMIC_ACQUIRE) != DATA_MAGIC) {
+      if (d->replaces_) return false;
+    } else if (!d->remove_ && !removed(l))
+      f(l, d);
+  }
+  return true;
+}
+
+// Is the record on disk for this key?  Only reads the start, unless there are many keys.  Returns -1 on an error.
+int Gen::read_key(const Index &i, uint64_t key) {
+  DataRead r = begin_disk_read(i, committed_);
+  if (!r.from_disk) return 0;  // overwritten
+  const uint64_t skip = data_offset_ + (uint64_t)i.offset_ * ATOMIC_WRITE_SIZE - r.start, l = size_to_length(i.size_);
+  int res = 0;
+  for (uint64_t bytes = std::min<uint64_t>(r.bytes, SAFE_BLOCK_SIZE);; bytes = r.bytes) {
+    void *buf = new_aligned(bytes);
+    const Data *d = (const Data *)((char *)buf + skip);
+    res = pread(slice_->fd_, buf, bytes, (off_t)r.start) == (ssize_t)bytes ? 0 : -1;
+    bool more = false;
+    if (!res && d->magic_ == DATA_MAGIC && !d->remove_ && d->offset_ == i.offset_) {
+      uint64_t end = offsetof(Data, chain_) + d->nkeys_ * sizeof(KeyChain);
+      more = end <= l && skip + end > bytes;
+      if (end <= l && !more)
+        for (uint32_t k = 0; k < d->nkeys_; k++) res = res || d->chain_[k].key_ == key;
+    }
+    delete_aligned(buf);
+    if (!more) break;
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  return submitted_ > r.position + data_size_ ? 0 : res;
+}
+
+int Gen::find_values(uint64_t key, std::vector<FoundValue> &found) {
+  while (true) {
+    found.clear();
+    std::unique_lock<std::mutex> lock(key_shard(key).mutex);
+    if (foreach_value(key, [&](const Index &i, const Data *d) { found.push_back({i, d != nullptr, d != nullptr}); })) break;
+    lock.unlock();
+    std::this_thread::yield();
+  }
+  for (auto &f : found) {
+    if (f.in_buffer) continue;
+    int r = read_key(f.index, key);
+    if (r < 0) return -1;
+    f.same_key = r;
+  }
+  return 0;
+}
+
+int Gen::reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vector<std::vector<FoundValue>> &found,
+                         Reservation *r) {
+  if (io_error_ || hdb()->read_only_) return -1;
+  // The number of nodes for a key is limited, see FoundIndexes.
+  for (int i = 0; i < nkeys; i++) {
+    int replacing = 0;
+    for (uint64_t n = sector_state_[key_to_sector(key[i])].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE; n;
+         n = lookaside_[n].next)
+      replacing += lookaside_[n].key == key[i] && std::bit_cast<Index>(lookaside_[n].index).tag_;
+    if (replacing >= FoundIndexes::MAX_REPLACING - 1) {
+      commit_upto(header_->write_serial_);
+      return io_error_ ? -1 : 1;
+    }
+  }
+  const uint64_t hsize = sizeof(Data) + sizeof(DataFooter) + (nkeys - 1) * sizeof(KeyChain);
+  const uint32_t size = length_to_size(len + hsize);
+  // In the log there is an entry for the new record, and for each old one with the keys next to each other which had it.
+  auto same_record = [](const Index &a, const Index &b) {
+    return a.offset_ == b.offset_ && a.phase_ == b.phase_ && a.size_ == b.size_;
+  };
+  const Index none(0, 0, 0, 0, 0);
+  uint64_t log_bytes = log_entry_size(nkeys);
+  Index last = none;
+  for (int i = 0; i < nkeys; i++) {
+    Index x = none;
+    for (auto &f : found[i])
+      if (f.same_key) x = f.index;
+    if (x.size_) log_bytes += i && same_record(x, last) ? sizeof(uint64_t) : log_entry_size(1);
+    last = x;
+  }
+  WriteBuffer *b = get_buffer(log_bytes, size_to_length(size));
+  if (!b || io_error_) return -1;
+  // The lock is not released from here on.
+  std::vector<Index> old(nkeys, none);
+  std::vector<uint64_t> need_entry;
+  std::vector<uint16_t> same_entry(nkeys);
+  for (int i = 0; i < nkeys; i++) {
+    bool changed = false;
+    bool ok = foreach_value(key[i], [&](const Index &x, const Data *d) {
+      auto f = std::find_if(found[i].begin(), found[i].end(), [&](auto &f) { return same_record(f.index, x); });
+      changed = changed || f == found[i].end();
+      if (changed || !f->same_key) return;
+      changed = old[i].size_;  // there are several
+      old[i] = Index(x.offset_, KEY2TAG(key[i]), x.size_, 0, x.phase_);
+      // The entry of one which is about to be overwritten may be reused before this is committed, see reserve_move().
+      uint64_t position;
+      same_entry[i] = d || (find_position(x, committed_, data_size_, &position) &&
+                            submitted_ + 2 * WRITE_BUFFERS * hdb()->write_buffer_size_ <= position + data_size_);
+    });
+    if (!ok || changed) return 1;
+    if (!same_entry[i]) need_entry.push_back(key[i]);
+  }
+  if (need_entry.size() && check_index_space(need_entry.data(), need_entry.size())) return -1;
+  Data *d = add_record(this, b, key, nkeys, size);
+  d->replaces_ = 1;
+  Index index(d->offset_, 0, d->size_, 0, d->phase_);
+  for (int i = 0, end; i < nkeys; i = end) {
+    for (end = i; end < nkeys && same_record(old[i], old[end]); end++) d->chain_[end].next_ = old[end];
+    Index removed(old[i].offset_, 0, old[i].size_, 1, old[i].phase_);
+    if (old[i].size_) insert_log(&key[i], end - i, &removed);
+  }
+  insert_log(key, nkeys, &index);
+  for (int i = 0; i < nkeys; i++) {
+    SectorWriter w(this, key_to_sector(key[i]));
+    Index removed(old[i].offset_, 0, old[i].size_, 1, old[i].phase_);
+    index.tag_ = same_entry[i];
+    insert_lookaside(key[i], &index, d);
+    if (old[i].size_) insert_lookaside(key[i], &removed, d);
+  }
+  *r = {b, d, d->write_serial_ + 1};
+  return 0;
 }
 
 // Add the value to the hits if it is for this key, otherwise free it.  Returns false on an error.
@@ -2065,7 +2228,7 @@ int Gen::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
 
 // The next one may be in a write buffer, in which case it is in the lookaside, or on disk.
 int Gen::next(uint64_t key, Data *d, std::vector<HashDB::Extent> &hit) {
-  if (d->moved_) return 0;  // next_ is where it was
+  if (d->replaces_) return 0;  // next_ is no longer used
   for (uint32_t i = 0; i < d->nkeys_; i++) {
     const Index &next = d->chain_[i].next_;
     if (d->chain_[i].key_ != key || !next.size_) continue;

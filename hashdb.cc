@@ -28,6 +28,9 @@
 #include <cstring>
 #include <format>
 #include <iostream>
+#include <algorithm>
+#include <map>
+#include <set>
 #include <span>
 
 #define SPECIAL_CALLBACK(_c) 0
@@ -410,6 +413,150 @@ int HashDB::write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn seri
   awriter[0].result = 0;
   hdb->thread_pool_->add_job((void *(*)(void *))do_write_job, (void *)&awriter[0]);
   return 0;
+}
+
+// Replaces of the same key are one at a time, till the new value can be read.  The values may be in any of the slices, and
+// the new one is written to one which has one of these, so that the change is by a single record.
+static int replace_value(HDB *hdb, uint64_t *key, int nkeys, const void *data, uint64_t len, HashDB::SyncMode mode) {
+  if (hdb->read_only_ || hdb->chain_collisions_ || nkeys < 1) return -1;
+  std::set<int> stripes;
+  for (int i = 0; i < nkeys; i++) stripes.insert((key[i] ^ key[i] >> 32) % std::size(hdb->replace_mutex_));
+  std::vector<std::unique_lock<std::mutex>> locks;
+  for (int i : stripes) locks.emplace_back(hdb->replace_mutex_[i]);  // in order
+
+  auto all = all_gens(hdb);
+  std::map<Gen *, uint64_t> changed;  // and the serial to sync
+  // Remove all but the last "keep" of the values in one place.  Returns 1 if these have changed.
+  auto remove_values = [&](Gen *g, uint64_t k, const std::vector<FoundValue> &found, int keep) {
+    int n = std::count_if(found.begin(), found.end(), [](auto &f) { return f.same_key; }) - keep, res = 0;
+    for (auto &f : found) {
+      if (!f.same_key || n-- <= 0) continue;
+      Reservation r;
+      int x = g->remove_keys(&k, 1, f.index, true, &r);
+      if (x < 0) return -1;
+      if (!x) {
+        g->complete(r);
+        changed[g] = r.serial;
+      }
+      res |= x;
+    }
+    return res;
+  };
+  auto any = [](const std::vector<FoundValue> &found) {
+    return std::any_of(found.begin(), found.end(), [](auto &f) { return f.same_key; });
+  };
+  Gen *target = nullptr;
+  std::vector<uint64_t> elsewhere;  // keys which only have values in other places, to be removed once this one is durable
+  Reservation r;
+  while (true) {
+    std::vector<std::vector<std::vector<FoundValue>>> found(all.size(), std::vector<std::vector<FoundValue>>(nkeys));
+    for (size_t g = 0; g < all.size(); g++)
+      for (int i = 0; i < nkeys; i++)
+        if (all[g]->find_values(key[i], found[g][i])) return -1;
+    size_t t = all.size();
+    for (int i = 0; i < nkeys && t == all.size(); i++)
+      for (size_t g = 0; g < all.size() && t == all.size(); g++)
+        if (any(found[g][i])) t = g;
+    if (t == all.size()) t = hdb->current_write_slice_++ % hdb->slice_.size() * hdb->init_generations_;
+    target = all[t];
+    elsewhere.clear();
+    int res = 0;
+    for (int i = 0; i < nkeys && res >= 0; i++) {
+      bool here = any(found[t][i]), other = false;
+      for (size_t g = 0; g < all.size() && res >= 0; g++) {
+        if (g == t || !any(found[g][i])) continue;
+        other = true;
+        if (!here) continue;
+        int x = remove_values(all[g], key[i], found[g][i], 0);
+        res = x < 0 ? x : res | x;
+      }
+      if (here && res >= 0) {
+        int x = remove_values(target, key[i], found[t][i], 1);
+        res = x < 0 ? x : res | x;
+      }
+      if (!here && other) elsewhere.push_back(key[i]);
+    }
+    if (res < 0) return -1;
+    if (res) continue;
+    {
+      std::lock_guard<std::mutex> lock(target->mutex_);
+      res = target->reserve_replace(key, nkeys, len, found[t], &r);
+    }
+    if (res < 0) return -1;
+    if (!res) break;
+  }
+  target->complete_value(r, data, len);
+  changed[target] = r.serial;
+  if (elsewhere.size()) {
+    {
+      std::lock_guard<std::mutex> lock(target->mutex_);
+      if (target->sync_upto(r.serial)) return -1;
+    }
+    for (uint64_t k : elsewhere)
+      for (Gen *g : all) {
+        std::vector<FoundValue> found;
+        do {
+          if (g == target) break;
+          if (g->find_values(k, found) || remove_values(g, k, found, 0) < 0) return -1;
+        } while (any(found));
+      }
+  }
+  locks.clear();
+  int res = 0;
+  if (mode != HashDB::SyncMode::Async)
+    for (auto [g, serial] : changed) {
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      res |= g->sync_upto(serial, mode == HashDB::SyncMode::Sync ? hdb->sync_wait_msec_ : 0);
+    }
+  return res;
+}
+
+// Without a callback, or in a thread for it.
+static int with_callback(HDB *hdb, std::function<int()> f, HashDB::WriteCallback callback) {
+  if (!callback) return f();
+  struct Job {
+    std::function<int()> f;
+    HashDB::WriteCallback callback;
+  };
+  auto run = [](void *p) -> void * {
+    std::unique_ptr<Job> job((Job *)p);
+    job->callback(job->f());
+    return nullptr;
+  };
+  hdb->thread_pool_->add_job(run, new Job{std::move(f), std::move(callback)});
+  return 0;
+}
+
+int HashDB::replace(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback,
+                    SyncMode mode) {
+  HDB *hdb = (HDB *)this;
+  return with_callback(hdb, [=] {
+    // First, so that if it throws nothing was changed.
+    if (value_len > hdb->write_buffer_size_) return -1;
+    std::vector<uint8_t> value(value_len);
+    uint64_t len = std::min<uint64_t>(serializer(value), value_len);
+    return replace_value(hdb, key, nkeys, value.data(), len, mode);
+  }, callback);
+}
+int HashDB::replace(uint64_t *key, int nkeys, const void *data, int len, WriteCallback callback, SyncMode mode) {
+  HDB *hdb = (HDB *)this;
+  return with_callback(hdb, [=] { return replace_value(hdb, key, nkeys, data, len, mode); }, callback);
+}
+int HashDB::replace(uint64_t key, const void *data, int len, WriteCallback callback, SyncMode mode) {
+  HDB *hdb = (HDB *)this;
+  return with_callback(hdb, [=] {
+    uint64_t k = key;
+    return replace_value(hdb, &k, 1, data, len, mode);
+  }, callback);
+}
+int HashDB::replace(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, SyncMode mode) {
+  return replace(key, nkeys, value_len, serializer, nullptr, mode);
+}
+int HashDB::replace(uint64_t *key, int nkeys, const void *data, int len, SyncMode mode) {
+  return replace(key, nkeys, data, len, nullptr, mode);
+}
+int HashDB::replace(uint64_t key, const void *data, int len, SyncMode mode) {
+  return replace(key, data, len, nullptr, mode);
 }
 
 static void *do_remove_job(Writer *w) {
