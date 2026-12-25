@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <new>
+#include <stdexcept>
 #include <unistd.h>
 #include <stdio.h>
 #include <cstdarg>
@@ -197,6 +198,9 @@ int Gen::compute_sizes(uint64_t asize, uint32_t data_per_index) {
 int Gen::init_header(bool keep_layout) {
   uint64_t serial = std::chrono::high_resolution_clock::now().time_since_epoch().count();
   uint32_t data_per_index = hdb()->init_data_per_index_;
+  uint32_t retention = keep_layout ? header_->retention_ : RETENTION_FIFO;
+  if (hdb()->retention_ != HashDB::Retention::Stored)
+    retention = hdb()->retention_ == HashDB::Retention::Cache ? RETENTION_CACHE : RETENTION_FIFO;
   if (keep_layout) {  // and never go back to earlier serials
     data_per_index = header_->data_per_index_;
     serial = std::max<uint64_t>(serial, header_->write_serial_ + RECOVERY_SERIAL_SKIP);
@@ -215,6 +219,7 @@ int Gen::init_header(bool keep_layout) {
   header_->data_per_index_ = data_per_index;
   header_->size_ = size_;
   header_->generations_ = slice_->gen_.size();
+  header_->retention_ = retention;
   memcpy(sync_header_, header_, SAFE_BLOCK_SIZE);
   return 0;
 }
@@ -606,8 +611,23 @@ int Gen::open() {
       if (_init(true)) goto Lerror;
     } else {
       header_->clearing_ = 0;  // it was interrupted before anything was cleared
+      const HashDB::Retention stored =
+          header_->retention_ == RETENTION_CACHE ? HashDB::Retention::Cache : HashDB::Retention::Fifo;
+      if (header_->retention_ > RETENTION_CACHE ||
+          (hdb()->retention_ != HashDB::Retention::Stored && hdb()->retention_ != stored)) {
+        hdb()->err("created with another retention (%u) than was requested for gen %d '%s'", header_->retention_, igen_,
+                   slice_->pathname_);
+        goto Lerror;
+      }
       if (load_index()) goto Lerror;
     }
+  }
+  if (header_->retention_ == RETENTION_CACHE) {
+    if (hdb()->chain_collisions_) {
+      hdb()->err("chain_collisions_ can not be used with a cache, gen %d '%s'", igen_, slice_->pathname_);
+      goto Lerror;
+    }
+    if (!hdb()->read_only_) refresh_age_ = data_size_ * (1 - std::clamp(hdb()->refresh_part_, 0.0, 1.0));
   }
   for (auto &b : lbuf_) {
     b.start_ = (uint8_t *)new_aligned(log_buffer_size_);
@@ -857,6 +877,7 @@ void Gen::free() {
 }
 
 int Gen::close() {
+  while (refreshing_) std::this_thread::yield();  // if the thread pool is the user's
   std::lock_guard<std::mutex> lock(mutex_);
   int res = opened_ ? save() : 0;  // nothing valid to save if open() failed
   opened_ = false;
@@ -1613,6 +1634,7 @@ int Gen::reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r) {
   if (io_error_) return -1;  // may have failed while waiting for the buffer
   if (check_index_space(key, nkeys)) return -1;
   Data *d = add_record(this, b, key, nkeys, size);
+  count_written(size_to_length(size));
   if (hdb()->chain_collisions_) chain_keys_for_write(d);
   Index index(d->offset_, 0, d->size_, 0, d->phase_);
   insert_log(key, nkeys, &index);
@@ -1742,6 +1764,7 @@ int Gen::reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r, bool
   if (!b || io_error_) return -1;
   if (check && std::none_of(key, key + nkeys, [&](uint64_t k) { return in_use(k, *i); })) return 1;
   Data *d = add_record(this, b, key, nkeys, size);
+  count_written(l);
   d->remove_ = 1;
   d->length_ = sizeof(Index);
   memcpy(DATA_TO_PTR(d), (void *)i, sizeof(Index));  // may be unaligned
@@ -1784,6 +1807,7 @@ int Gen::reserve_move(const DataRead &from, Reservation *r) {
   Data *n = add_record(this, b, keys.data(), keys.size(), length_to_size(d->length_ + hsize));
   assert(n->size_ <= d->size_);
   n->moved_ = n->replaces_ = 1;
+  refresh_budget_ -= size_to_length(n->size_);
   for (uint32_t i = 0; i < n->nkeys_; i++)
     n->chain_[i].next_ = Index(d->offset_, KEY2TAG(keys[i]), d->size_, 0, d->phase_);
   Index index(n->offset_, 1, n->size_, 0, n->phase_), removed(d->offset_, 0, d->size_, 1, d->phase_);
@@ -1812,14 +1836,17 @@ void Gen::complete_move(const DataRead &from, const Reservation &r) {
   complete_value(r, DATA_TO_PTR(d), d->length_);
 }
 
+// The copy has a new hash, so do not make corrupt data valid.
+bool Gen::verify_for_move(const DataRead &r) {
+  if (verify_data_hash((Data *)r.buf)) return true;
+  hdb()->err("hash mismatch moving data, slice %d generation %d offset %lld", slice_->islice_, igen_,
+             (long long)r.index.offset_ * ATOMIC_WRITE_SIZE);
+  return false;
+}
+
 int Gen::relocate(const DataRead &from) {
   if (!from.from_disk || !from.ok || from.overwritten) return 1;
-  // The copy has a new hash, so do not make corrupt data valid.
-  if (!verify_data_hash((Data *)from.buf)) {
-    hdb()->err("hash mismatch moving data, slice %d generation %d offset %lld", slice_->islice_, igen_,
-               (long long)from.index.offset_ * ATOMIC_WRITE_SIZE);
-    return -1;
-  }
+  if (!verify_for_move(from)) return -1;
   Reservation r;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1827,6 +1854,66 @@ int Gen::relocate(const DataRead &from) {
   }
   complete_move(from, r);
   return 0;
+}
+
+// Would get_buffer() return without waiting?
+bool Gen::has_space(uint64_t log_bytes, uint64_t l) {
+  const WriteBuffer &b = lbuf_[cur_log_], &w = wbuf_[cur_write_];
+  return !b.writing_ && !w.writing_ && b.cur_ + log_bytes < b.end_ && w.cur_ + l <= w.end_ &&
+         w.offset_ + (w.cur_ - w.start_) + l <= data_offset_ + data_size_;
+}
+
+// Bytes written other than by moves, so that more may be moved.  What can be saved up is limited, so that after a lot of
+// writes there are not a lot of moves at once.  Needs the lock.
+void Gen::count_written(uint64_t bytes) {
+  if (refresh_age_ == std::numeric_limits<uint64_t>::max()) return;
+  refresh_budget_ = std::min<int64_t>(refresh_budget_ + (int64_t)(bytes * hdb()->refresh_limit_), data_size_ / 4);
+}
+
+void Gen::refresh_old(const DataRead &r, uint64_t key) {
+  const uint64_t MAX_INLINE = 32 << 10;  // copying and hashing more takes too long
+  const Data *d = (const Data *)r.buf;
+  if (std::none_of(d->chain_, d->chain_ + d->nkeys_, [&](const KeyChain &k) { return k.key_ == key; })) return;
+  const uint64_t l = size_to_length(d->size_);
+  if (l <= MAX_INLINE) {
+    if (!r.hash_checked && !verify_for_move(r)) return;  // if it was then it was valid, and has not changed since
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock && has_space(2 * log_entry_size(d->nkeys_), l)) {
+      Reservation to;
+      if (reserve_move(r, &to)) return;
+      lock.unlock();
+      complete_move(r, to);
+      refreshed_++;
+      return;
+    }
+  }
+  // Otherwise with a copy in another thread, though not if too many are waiting.
+  if (refreshing_.fetch_add(l) + l > hdb()->write_buffer_size_) {
+    refreshing_ -= l;
+    return;
+  }
+  struct Job {
+    Gen *gen;
+    DataRead read;
+  };
+  auto job = new Job{this, r};
+  job->read.buf = new_aligned(l);
+  memcpy(job->read.buf, r.buf, l);
+  auto run = [](void *p) -> void * {
+    std::unique_ptr<Job> job((Job *)p);
+    if (!job->gen->relocate(job->read)) job->gen->refreshed_++;
+    const uint64_t l = size_to_length(((Data *)job->read.buf)->size_);
+    delete_aligned(job->read.buf);
+    job->gen->refreshing_ -= l;
+    return nullptr;
+  };
+  try {
+    hdb()->thread_pool_->add_job(run, job);
+  } catch (const std::runtime_error &) {  // this read is one of the last which close() waits for
+    delete_aligned(job->read.buf);
+    delete job;
+    refreshing_ -= l;
+  }
 }
 
 // Until the new record is complete reads find the old one, so wait for any which there are now.
@@ -2037,6 +2124,7 @@ int Gen::reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vect
   }
   if (need_entry.size() && check_index_space(need_entry.data(), need_entry.size())) return -1;
   Data *d = add_record(this, b, key, nkeys, size);
+  count_written(size_to_length(size));
   d->replaces_ = 1;
   Index index(d->offset_, 0, d->size_, 0, d->phase_);
   for (int i = 0, end; i < nkeys; i = end) {
@@ -2153,7 +2241,10 @@ void Gen::loaded(DataRead &r, bool ok) {
   uint64_t o = data_offset_ + ((uint64_t)r.index.offset_) * ATOMIC_WRITE_SIZE;
   if (o != r.start) memmove(r.buf, (char *)r.buf + (o - r.start), l);  // the caller frees the address of the record
   Data *d = (Data *)r.buf;
-  if (hdb()->check_hash_ || r.unverified) r.hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
+  if (hdb()->check_hash_ || r.unverified) {
+    r.hash_ok = size_to_length(d->size_) == l && verify_data_hash(d);
+    r.hash_checked = true;
+  }
 }
 
 // Third, was it overwritten?  This needs no lock.
@@ -2212,8 +2303,13 @@ int Gen::read(uint64_t key, std::vector<HashDB::Extent> &hit) {
     error = again = false;
     begin_read(key, reads);
     for (auto &r : reads) {
-      if (r.from_disk) read_from_disk(r);
-      error = !add_hit(r.from_disk ? finish_read(r) : r.data, key, hit) || error;
+      Data *d = r.data;
+      if (r.from_disk) {
+        read_from_disk(r);
+        d = finish_read(r);
+        if (d && d != BAD_DATA) refresh(r, key);
+      }
+      error = !add_hit(d, key, hit) || error;
       again = again || r.overwritten;
     }
     if (again) {  // it may have been moved

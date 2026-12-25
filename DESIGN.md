@@ -102,6 +102,8 @@ Writes which were lost may have partly overwritten older data. After an unclean 
 
 `replace()` works in the same way, with `replaces_` set and a new value instead of a copy (`moved_` is only set for a copy). See `replace_value()`.
 
+For a cache, `Gen::refresh()` moves a record which was read when it is old. It never waits, see [RETENTION.md](RETENTION.md).
+
 ## Performance Analysis
 
 ### Read Performance

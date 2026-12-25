@@ -231,6 +231,7 @@ class Ring {
   void complete(Op *op, int result) {
     KeyRead *k = op->key_read;
     Data *d = op->gen->end_read(op->read, result >= 0 && (uint64_t)result == op->read.bytes);
+    if (d && d != BAD_DATA) op->gen->refresh(op->read, k->batch->keys[k->index]);
     k->error = !add_hit(d, k->batch->keys[k->index], k->hits) || k->error;
     k->overwritten = k->overwritten || op->read.overwritten;
     delete op;

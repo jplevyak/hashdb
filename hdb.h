@@ -18,6 +18,7 @@ class HDB : public HashDB {
   std::thread sync_thread_;
   std::condition_variable sync_condition_;
   int exiting_{0};
+  bool cache_{false};            // Retention::Cache
   bool finish_clearing_{false};  // on open, see Header::clearing_
   std::mutex reinitialize_mutex_;
   std::mutex replace_mutex_[64];  // for keys with the same number modulo 64, see replace_value()

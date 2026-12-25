@@ -1,6 +1,6 @@
 # Keeping data: database and cache modes
 
-Status: steps 1 to 3 are done, the rest is a proposal. Nothing moves records yet, other than tests.
+Status: steps 1 to 4 are done, database mode is a proposal.
 
 ## Summary
 
@@ -18,7 +18,7 @@ Both need the same thing, which is to move a record safely. The proposal is to b
 | 1 | **Done:** sync the data before the index which refers to it. This fixed a bug. | Small |
 | 2 | **Done:** `relocate()`, and `remove()` of a record which has moved | Medium |
 | 3 | **Done:** `replace()`, to write a key without keeping the old value | Small, after step 2 |
-| 4 | Cache mode | Small, after step 2 |
+| 4 | **Done:** Cache mode | Small, after step 2 |
 | 5 | Database mode | Large |
 
 ## Choosing the mode
@@ -126,16 +126,30 @@ Limit refreshes to a multiple of what is written otherwise, by default 1. This i
 
 ### It must not slow down reads
 
-A refresh is optional, and can be done on the next read instead. So it is skipped if the limit has been reached, `Gen::mutex_` is not free, or there is no space in the write buffer. The threads for reading many keys must never wait. Large values should be left to another thread, as copying and hashing takes a while.
+A refresh is optional, and can be done on the next read instead. So it is skipped if the limit has been reached. A record of up to 32KB is copied by the thread which read it, if `Gen::mutex_` is free and there is space in the write buffer. Otherwise a copy is left to the thread pool, or skipped if there is already `write_buffer_size_` waiting there.
 
 Losing a refresh in a crash does no harm, so these need no sync other than that of step 1.
 
-### Options
+### As built
 
-- The part to refresh, by default 1/2.
-- The limit, by default 1.
+- `retention_` is `Fifo` or `Cache`, and is stored in the header when a database is created. It uses a field which was 0, which is `Fifo`, so the format has not changed. Older versions of this code ignore it, so would open a cache as `Fifo`.
+- `refresh_part_` is the part to refresh, by default 1/4 (see below, 1/2 was proposed).
+- `refresh_limit_` is the limit, by default 1. What is not used is saved up, to at most 1/4 of the capacity.
+- `write()` replaces other values, unless `write_adds_` is set.
+- Nothing is refreshed in read only mode, from `next()`, or when reading another key with the same place in the index.
+- `chain_collisions_` can not be used, as records can not be moved with it.
 
-It is not useful to refresh in read only mode, or from `next()`.
+### What it gains
+
+This reads keys at random, and writes those which were not found. There are 4 times as many keys as fit in 256MB, and how often each is read follows a Zipf distribution. One run of each, with one thread and a RAM disk:
+
+| | Zipf 0.8: found | written | Zipf 1.0: found | written |
+|---|---|---|---|---|
+| `Fifo` | 60.0% | 780MB | 82.2% | 346MB |
+| `Cache`, 1/2 | 61.7% | 1025MB | 83.2% | 494MB |
+| `Cache`, 1/4 | 62.0% | 887MB | 83.5% | 410MB |
+
+So here it finds a little more, for more writes, and 1/4 is better than 1/2 at both. What is read once by chance is also refreshed, and takes space from others. `Fifo` also does well as what is often read is soon written again after it is lost. The gain is that those values are not lost at all, which matters most if they are expensive to get again.
 
 ## Step 5: database mode
 

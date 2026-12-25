@@ -104,12 +104,12 @@ static void power_loss() {
   _exit(0);
 }
 
-static void count_padding(const void *buf, size_t count, off_t offset);
+static void count_others(const void *buf, size_t count, off_t offset);
 
 extern "C" ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   check_aligned((uintptr_t)buf, count, offset);
   std::lock_guard<std::mutex> lock(disk_mutex);
-  count_padding(buf, count, offset);
+  count_others(buf, count, offset);
   if (writes_left >= 0 && count) {
     check_write_order(offset);
     void *old = new_aligned(count);
@@ -186,14 +186,14 @@ struct Shared {
 };
 static Shared *shared;
 
-// The padding which fills each write to a whole number of sectors.
-static void count_padding(const void *buf, size_t count, off_t offset) {
-  if (header_offset < 0 || offset < data_begin || sector == ATOMIC_WRITE_SIZE) return;
+// The padding which fills each write to a whole number of sectors, and records which were moved.
+static void count_others(const void *buf, size_t count, off_t offset) {
+  if (header_offset < 0 || offset < data_begin) return;
   for (size_t i = 0; i < count;) {
     Data *d = (Data *)((char *)buf + i);
     if (!d->size_) _exit(2);
     uint64_t len = size_to_length(d->size_);
-    if (d->padding_ && len < sector) shared->total += len;
+    if ((d->padding_ && len < sector) || d->moved_) shared->total += len;
     i += len;
   }
 }
@@ -228,8 +228,11 @@ static const Config configs[] = {
     }                                                  \
   } while (0)
 
+static bool cache = false;  // values which are read may be written again
+
 static std::unique_ptr<HashDB> open_db(const Config &c) {
   auto db = HashDB::create();
+  db->retention_ = cache ? HashDB::Retention::Cache : HashDB::Retention::Fifo;
   db->concurrency_ = 4;
   db->write_buffer_size_ = c.write_buffer_size;
   db->init_data_per_index_ = c.data_per_index;
@@ -324,7 +327,7 @@ static void move(HashDB *db, int k) {  // < 0 for one of those which are replace
     g->read_from_disk(r);
     Data *d = g->finish_read(r);
     if (!d || d == BAD_DATA) continue;
-    uint64_t position = shared->total += size_to_length(d->size_);
+    uint64_t position = shared->total;
     int res = g->relocate(r);
     delete_aligned(d);
     CHECK(res >= 0, "move key %d", k);
@@ -569,6 +572,7 @@ static int run_database(const Config &c, uint64_t seed, double seconds, uint64_t
   shared = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (shared == MAP_FAILED) return 1;
   std::mt19937_64 rng(seed);
+  cache = rng() % 2;
   auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
   int rounds = 0;
   while (std::chrono::steady_clock::now() < end && shared->nkeys < Shared::MAX / 2) {
@@ -590,7 +594,7 @@ static int run_database(const Config &c, uint64_t seed, double seconds, uint64_t
     }
     rounds++;
   }
-  printf("PASS: seed %lu: %d rounds, %ld power losses, %d keys, %ld values checked\n", seed, rounds, shared->crashes,
+  printf("PASS: seed %lu%s: %d rounds, %ld power losses, %d keys, %ld values checked\n", seed, cache ? " cache" : "", rounds, shared->crashes,
          (int)shared->nkeys, shared->checked);
   return 0;
 }

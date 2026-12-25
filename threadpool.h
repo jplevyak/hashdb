@@ -39,6 +39,7 @@ class ThreadPool {
   template <class F, class... Args>
   auto enqueue(F &&f, Args &&...args) -> std::future<std::invoke_result_t<F, Args...>>;
   void add_job(void *(*pfn)(void *), void *arg);
+  void stop();  // completes what was added, which can not add more as enqueue() will throw
   static std::thread thread_create(void *(*pfn)(void *), void *arg);
 
  private:
@@ -116,8 +117,10 @@ inline void ThreadPool::add_job(void *(*pfn)(void *), void *arg) {
 
 inline std::thread ThreadPool::thread_create(void *(*pfn)(void *), void *arg) { return std::thread(pfn, arg); }
 
-// the destructor joins all threads
-inline ThreadPool::~ThreadPool() {
+inline ThreadPool::~ThreadPool() { stop(); }
+
+// joins all threads
+inline void ThreadPool::stop() {
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);  // else a worker about to wait misses the notify
     stop_ = true;
@@ -125,7 +128,8 @@ inline ThreadPool::~ThreadPool() {
 
   condition_.notify_all();
 
-  for (ThreadPool::size_type i = 0; i < workers_.size(); ++i) workers_[i].join();
+  for (auto &w : workers_) w.join();
+  workers_.clear();
 }
 
 #endif

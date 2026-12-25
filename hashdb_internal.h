@@ -139,7 +139,10 @@ struct Header {
   // For HashDB::reinitialize(), so that after a crash either everything is cleared or nothing.  First this is set to
   // PREPARED for all generations, and then for the first to COMMITTED, on which all of these are to be cleared.
   uint32_t clearing_;
+  uint32_t retention_;  // see HashDB::Retention, 0 is Fifo
 };
+#define RETENTION_FIFO 0
+#define RETENTION_CACHE 1
 #define CLEARING_PREPARED 1
 #define CLEARING_COMMITTED 2
 

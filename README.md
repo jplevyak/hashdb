@@ -115,6 +115,7 @@ If writing to disk fails, `Async` writes which have already returned may be lost
   });
   ```
 - **Replacing a value:** `replace(key, data, len)` removes any other values for the key. Reads find the old value or the new one, also after a crash. If the old value is on disk this first reads the start of it.
+- **Cache:** set `retention_` to `HashDB::Retention::Cache` when creating a database. Values which are read when in the oldest quarter of the data are written again, so those in use are kept. Other values are lost once new ones need the space. Also `write()` replaces other values for the key, as `replace()`.
 - **Callbacks:** `read()`, `write()`, `replace()` and `remove()` accept a callback, which runs on another thread. The keys and data passed to `write()` or `replace()` must stay valid until then.
 - **Building a value in place:** `write()` accepts a function which fills in the buffer, avoiding a copy.
 - **Clearing the database:** `reinitialize()`. If this is interrupted by a crash then either everything is cleared, or nothing.
@@ -137,6 +138,10 @@ Set these on the `HashDB` before calling `open()`:
 | `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
 | `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |
 | `concurrency_` | 100 | Threads per slice for callbacks |
+| `retention_` | `Stored` | `Fifo` or `Cache`, for a new database. `Stored` uses what an existing one was created with, or `Fifo` for a new one. |
+| `refresh_part_` | 0.25 | For a cache, the oldest part of the data, in which values are written again if read. With more, values which are read less often are also kept, but more is written. |
+| `refresh_limit_` | 1 | For a cache, the most bytes to write again for each byte written otherwise |
+| `write_adds_` | `false` | For a cache, `write()` adds a value instead of replacing others |
 | `io_uring_threads_` | 4 | Threads for reading many keys, 0 to use the thread pool instead |
 
 ## Tests

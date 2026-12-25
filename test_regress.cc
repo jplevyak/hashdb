@@ -2940,6 +2940,298 @@ static void replace_crash() {
   CHECK(crashed > 20 && newer);
 }
 
+using Retention = HashDB::Retention;
+
+static std::unique_ptr<HashDB> open_cache(Retention retention = Retention::Cache, std::function<void(HashDB *)> f = {},
+                                          int options = 0) {
+  auto db = HashDB::create();
+  db->retention_ = retention;
+  db->refresh_part_ = 0.5;
+  db->write_buffer_size_ = 256 << 10;
+  db->init_data_per_index_ = 1024;
+  if (f) f(db.get());
+  CHECK(!db->slice("cache.data", 32 << 20) && !db->open(options));
+  return db;
+}
+
+// The retention is that which the database was created with.
+static void retention() {
+  auto fails = [](Retention r, bool chain = false) {
+    auto db = HashDB::create();
+    db->retention_ = r;
+    db->chain_collisions_ = chain;
+    return db->slice("cache.data") || db->open();
+  };
+  auto adds = [](HashDB *db) {
+    CHECK(!put(db, 1, "a") && !put(db, 1, "b"));
+    Hits hits;
+    CHECK(!db->read(1, hits));
+    for (auto &h : hits) db->free_chunk(h.data);
+    return hits.size() > 1;
+  };
+  CHECK(adds(open_cache(Retention::Stored).get()));
+  CHECK(fails(Retention::Cache) && !fails(Retention::Fifo) && !fails(Retention::Stored));
+  auto db = HashDB::create();  // change it
+  db->retention_ = Retention::Cache;
+  CHECK(!db->slice("cache.data") && !db->reinitialize() && !db->open() && get(db.get(), 1) == 1 && !adds(db.get()));
+  CHECK(has(db.get(), 1, "b"));
+  uint64_t key = 1;
+  auto serializer = [](std::span<uint8_t> s) -> uint64_t { return s[0] = 'c', 1; };
+  std::atomic<int> done{0};
+  auto callback = [&](int r) { done += r ? 100 : 1; };
+  CHECK(!db->write(&key, 1, 10, serializer) && has(db.get(), 1, "c"));
+  CHECK(!db->write(1, "d", 1, callback));
+  wait_for(done, 1);
+  CHECK(has(db.get(), 1, "d") && !db->write(&key, 1, 10, serializer, callback));
+  wait_for(done, 2);
+  CHECK(has(db.get(), 1, "c") && !db->reinitialize() && !adds(db.get()) && !db->close());
+  CHECK(fails(Retention::Fifo) && !fails(Retention::Cache) && !fails(Retention::Stored) && fails(Retention::Stored, true));
+  db = HashDB::create();
+  CHECK(!db->slice("cache.data") && !db->open() && !db->reinitialize() && !adds(db.get()) && !db->close());
+  CHECK(fails(Retention::Fifo));
+  db = HashDB::create();
+  db->write_adds_ = true;
+  CHECK(!db->slice("cache.data") && !db->open() && adds(db.get()) && !db->close());
+  db = HashDB::create();  // slices which are not the same
+  CHECK(!db->slice("cache.data") && !db->slice("other.data", 32 << 20) && db->open());
+  // One which was created by a later version.
+  int fd = open("cache.data", O_RDWR);
+  uint32_t later = 2;
+  CHECK(pwrite(fd, &later, sizeof(later), offsetof(Header, retention_)) == sizeof(later) && !close(fd));
+  CHECK(fails(Retention::Stored) && fails(Retention::Cache));
+}
+
+// Those which are read often enough are kept, by each way to read.  Others are not, or without a cache.
+static void cache_keeps() {
+  const int KEYS = 100;
+  auto value = [](uint64_t k) { return std::string(k % 10 ? 100 + k * 37 : 50000 + k, 'a' + k % 26); };
+  std::vector<uint64_t> keys;
+  for (uint64_t k = 0; k < KEYS; k++) keys.push_back(k);
+  for (int how = 0; how < 5; how++) {
+    if (how) CHECK(!unlink("cache.data"));
+    auto db = open_cache(how == 3 ? Retention::Fifo : Retention::Cache, [&](HashDB *db) {
+      if (how == 4) db->refresh_part_ = 0;
+    });
+    Gen *g = first_gen(db.get());
+    for (uint64_t k : keys) CHECK(!put(db.get(), k, value(k)) && !put(db.get(), k + 5000, value(k)));  // the latter not read
+    uint64_t n = 0;
+    std::atomic<int> found{0};
+    int expected = 0;
+    for (int i = 0; i < 40; i++) {  // 5 passes
+      fill(db.get(), g->data_size_ / 8, &n);
+      expected += KEYS;
+      if (how == 0) {
+        for (uint64_t k : keys) found += has(db.get(), k, value(k));
+      } else if (how == 1) {
+        auto results = get_many(db.get(), keys);
+        for (uint64_t k : keys) found += !results[k].result && results[k].values[0] == value(k);
+      } else {
+        std::atomic<int> done{0};
+        for (uint64_t k : keys)
+          CHECK(!db->read(k, [&, k](int r, Hits hits) {
+            CHECK(r || (hits.size() == 1 && std::string((char *)hits[0].data, hits[0].len) == value(k)));
+            found += !r;
+            for (auto &h : hits) db->free_chunk(h.data);
+            done++;
+          }));
+        wait_for(done, KEYS);
+      }
+      while (g->refreshing_) usleep(100);
+    }
+    printf("%d: found %d of %d, %lu refreshed\n", how, found.load(), expected, g->refreshed_.load());
+    if (how < 3) {
+      CHECK(found == expected && g->refreshed_ >= KEYS * 5);
+      CHECK(g->refreshed_ < KEYS * 15);  // not each time that these are read
+    } else
+      CHECK(found < expected / 3 && !g->refreshed_);
+    for (uint64_t k : keys) CHECK(get(db.get(), k + 5000) == 1);
+  }
+}
+
+// Only as much is written again as is written otherwise, whatever is read.
+static void cache_limit() {
+  auto db = open_cache();
+  Gen *g = first_gen(db.get());
+  uint64_t n = 0;
+  const std::string v(4000, 'v');
+  const uint64_t KEYS = g->data_size_ / 4096 * 9 / 10;  // almost all of it
+  for (uint64_t k = 0; k < KEYS; k++) CHECK(!put(db.get(), k * 0x9E3779B97F4A7C15ull, v));
+  CHECK(!put(db.get(), 1, "", Mode::Flush));
+  auto read_all = [&] {
+    uint64_t found = 0;
+    for (uint64_t k = 0; k < KEYS; k++) found += !get(db.get(), k * 0x9E3779B97F4A7C15ull);
+    while (g->refreshing_) usleep(100);
+    return found;
+  };
+  for (int i = 0; i < 3; i++) read_all();
+  uint64_t refreshed = g->refreshed_, serial = g->header_->write_serial_;
+  CHECK(refreshed && refreshed * 4096 <= g->data_size_ / 4 + 32768);
+  uint64_t found = read_all();
+  CHECK(read_all() == found && g->refreshed_ == refreshed && g->header_->write_serial_ == serial);
+  for (int i = 0; i < 20; i++) {
+    uint64_t before = g->submitted_;
+    refreshed = g->refreshed_;
+    fill(db.get(), 1 << 20, &n);
+    read_all();
+    CHECK(!put(db.get(), 1, "", Mode::Flush));
+    CHECK((g->refreshed_ - refreshed) * 4096 < (3 << 20) / 2 && g->submitted_ - before < 3 << 20);
+  }
+  CHECK(!db->close());
+  db = open_cache(Retention::Stored, {}, HashDB::HDB_READ_ONLY);
+  g = first_gen(db.get());
+  serial = g->header_->write_serial_;
+  read_all();
+  CHECK(!g->refreshed_ && g->header_->write_serial_ == serial);
+}
+
+// Reads never wait to write a value again.
+static void cache_does_not_wait() {
+  auto db = open_cache();
+  Gen *g = first_gen(db.get());
+  uint64_t n = 0;
+  for (uint64_t k = 0; k < 10; k++) CHECK(!put(db.get(), k, std::string(k < 5 ? 3000 : 60000, 'v')));
+  fill(db.get(), g->data_size_ * 3 / 4, &n);
+  CHECK(!put(db.get(), 100, "", Mode::Flush));
+  {
+    std::lock_guard<std::mutex> lock(g->mutex_);
+    for (uint64_t k = 0; k < 10; k++) CHECK(!get(db.get(), k));
+    for (auto &r : get_many(db.get(), {0, 1, 2, 3, 4, 5, 6, 7, 8, 9})) CHECK(!r.result);
+    // Some are waiting in other threads, which use a limited amount of memory.
+    CHECK(!g->refreshed_ && g->refreshing_ > 5 * 3000 && g->refreshing_ <= db->write_buffer_size_);
+  }
+  while (g->refreshing_) usleep(100);
+  CHECK(g->refreshed_ >= 5 && g->refreshed_ < 10);
+  // While closing, with the thread pool of the user or not.
+  std::atomic<int> done{0};
+  for (int i = 0; i < 40; i++) {
+    CHECK(!db->close());
+    auto pool = std::make_unique<ThreadPool>(4);
+    ThreadPool *p = pool.get();
+    db = open_cache(Retention::Stored, [&](HashDB *db) {
+      if (i % 2) db->thread_pool_ = std::move(pool);
+    });
+    fill(db.get(), 1 << 20, &n);
+    CHECK(!put(db.get(), 100, "", Mode::Flush));
+    done = 0;
+    for (uint64_t k = 0; k < 10; k++)
+      CHECK(!db->read(k, [&](int, Hits hits) {
+        for (auto &h : hits) free(PTR_TO_DATA(h.data));
+        done++;
+      }));
+    if (i % 2) wait_for(done, 10);
+    CHECK((db->thread_pool_.get() == p) == i % 2);
+    if (i % 2 == 0) {
+      CHECK(!db->close() && done == 10);
+      db = open_cache();
+    }
+  }
+}
+
+// Jobs in the thread pool of the user must be complete before it is closed.
+static void cache_close_waits() {
+  std::atomic<bool> stop{false}, closed{false};
+  auto pool = std::make_unique<ThreadPool>(1);
+  auto db = open_cache(Retention::Cache, [&](HashDB *db) { db->thread_pool_ = std::move(pool); });
+  db->thread_pool_->enqueue([&] {
+    while (!stop) usleep(100);
+  });
+  Gen *g = first_gen(db.get());
+  uint64_t n = 0;
+  CHECK(!put(db.get(), 1, std::string(60000, 'v')));
+  fill(db.get(), g->data_size_ * 3 / 4, &n);
+  CHECK(!put(db.get(), 100, "", Mode::Flush) && !get(db.get(), 1) && g->refreshing_);
+  std::thread closing([&] {
+    CHECK(!db->close());
+    closed = true;
+  });
+  usleep(100000);
+  CHECK(!closed);
+  stop = true;
+  closing.join();
+  db = open_cache();
+  CHECK(has(db.get(), 1, std::string(60000, 'v')));
+}
+
+// Reading a key does not keep the value of another with the same place in the index.
+static void cache_other_key() {
+  auto db = open_cache();
+  Gen *g = first_gen(db.get());
+  uint64_t n = 0;
+  const uint64_t key = 5ull << 48 | 5, other = key | 1ull << 32;
+  CHECK(!put(db.get(), key, "value"));
+  fill(db.get(), g->data_size_ * 3 / 4, &n);
+  CHECK(!put(db.get(), 100, "", Mode::Flush));
+  CHECK(get(db.get(), other) == 1 && get_many(db.get(), {other})[0].result == 1 && !g->refreshed_);
+  CHECK(has(db.get(), key, "value") && g->refreshed_ == 1);
+}
+
+static void cache_concurrently() {
+  auto db = open_cache();
+  Gen *g = first_gen(db.get());
+  const int KEYS = 300;
+  auto value = [](uint64_t k, uint64_t v) {
+    std::string s(8 + (k * 97 + v) * 31 % (k % 50 ? 4000 : 60000), 'a' + (k + v) % 26);
+    memcpy(s.data(), &v, 8);
+    return s;
+  };
+  std::atomic<uint64_t> last[KEYS]{}, hits{0}, misses{0};
+  std::atomic<bool> stop{false};
+  std::mutex order[KEYS];
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 6; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      while (!stop) {
+        std::vector<uint64_t> keys(1 + rng() % 8), before;
+        for (auto &k : keys) before.push_back(last[k = rng() % KEYS]);
+        auto check = [&](size_t i, const std::string &s) {
+          uint64_t v;
+          CHECK(s.size() >= 8);
+          memcpy(&v, s.data(), 8);
+          CHECK(v >= before[i] && s == value(keys[i], v));
+          hits++;
+        };
+        if (t % 2) {
+          auto r = get_many(db.get(), keys);
+          for (size_t i = 0; i < keys.size(); i++) {
+            CHECK(r[i].result >= 0 && r[i].values.size() <= 1);
+            if (!r[i].result) check(i, r[i].values[0]);
+          }
+        } else {
+          std::string s;
+          if (!get(db.get(), keys[0], &s)) {
+            check(0, s);
+            if (rng() % 50 == 0) {
+              Hits h;
+              std::lock_guard<std::mutex> lock(order[keys[0]]);
+              if (!db->read(keys[0], h)) {
+                CHECK(!db->remove(h[0].data) && get(db.get(), keys[0]) == 1);
+                db->free_chunk(h[0].data);
+              }
+            }
+          } else
+            misses++;
+        }
+        if (rng() % 10 == 0) {
+          uint64_t k = rng() % KEYS;
+          std::lock_guard<std::mutex> lock(order[k]);
+          std::string s = value(k, last[k] + 1);
+          CHECK(!put(db.get(), k, s));
+          last[k]++;
+        }
+      }
+    });
+  uint64_t n = 0;
+  while (g->submitted_ < 10 * g->data_size_) {
+    fill(db.get(), 1 << 20, &n);
+    usleep(5000);
+  }
+  stop = true;
+  for (auto &t : threads) t.join();
+  printf("%lu hits, %lu misses, %lu refreshed\n", hits.load(), misses.load(), g->refreshed_.load());
+  CHECK(g->refreshed_ > 100 && !db->close());
+}
+
 // A buffer is not reused while a value is being read from it, and a value is not read from a buffer which was.
 static void read_while_reusing() {
   auto db = open_db();
@@ -3095,6 +3387,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(move_record), T(move_in_log), T(move_while_copying), T(remove_moved), T(move_in_full_sector), T(move_while_reading),
     T(move_concurrently), T(move_crash),
     T(replace), T(replace_errors), T(replace_in_full_sector), T(replace_same_key), T(replace_while_copying), T(replace_concurrently), T(replace_crash),
+    T(retention), T(cache_keeps), T(cache_limit), T(cache_does_not_wait), T(cache_close_waits), T(cache_other_key), T(cache_concurrently),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
 #undef T
 };

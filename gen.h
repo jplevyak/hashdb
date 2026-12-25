@@ -7,6 +7,7 @@
 #include <bit>
 #include <mutex>
 #include <condition_variable>
+#include <limits>
 
 class WriteBuffer {
  public:
@@ -124,6 +125,7 @@ struct DataRead {
   bool from_disk{false};
   bool unverified{false};  // it may have been overwritten before a crash
   bool ok{true}, hash_ok{true};
+  bool hash_checked{false};
   bool overwritten{false};  // since the lookup, so if the record was moved then another finds it
   Data *data{nullptr};  // if not from_disk: null if it is gone, or BAD_DATA
 };
@@ -147,6 +149,7 @@ class Gen {
   uint64_t data_offset_{0};
   uint64_t data_size_{0};
   int index_parts_{0};
+  uint64_t refresh_age_{std::numeric_limits<uint64_t>::max()};  // in bytes written since, the default is never
 
   void *raw_index_{nullptr};
   // Read only, as entries are read without a lock: change them with set_index() and set_next().
@@ -200,6 +203,10 @@ class Gen {
   std::atomic<uint64_t> committed_{0};
   IndexShard shard_[INDEX_LOCKS];
   BufferPins pins_[PIN_SLOTS]{};
+
+  std::atomic<int64_t> refresh_budget_{0};  // bytes which may be written again, changed with the lock
+  std::atomic<uint64_t> refreshed_{0};      // records
+  std::atomic<uint64_t> refreshing_{0};     // bytes waiting in the thread pool
 
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
@@ -276,6 +283,15 @@ class Gen {
   void complete_move(const DataRead &from, const Reservation &r);
   bool in_use(uint64_t key, const Index &i);
   Data *find_moved(const Data *d);
+  // For Retention::Cache, after reading a record from disk: write it again if it is old.  This does not wait, so may do
+  // nothing, as the next read can do it.
+  void refresh(const DataRead &r, uint64_t key) {
+    if (submitted_ - r.position > refresh_age_ && refresh_budget_.load(std::memory_order_relaxed) > 0) refresh_old(r, key);
+  }
+  void refresh_old(const DataRead &r, uint64_t key);
+  bool verify_for_move(const DataRead &r);
+  bool has_space(uint64_t log_bytes, uint64_t data_len);
+  void count_written(uint64_t bytes);
   void wait_for_replacement(uint64_t key);
   int remove_keys(uint64_t *key, int nkeys, Index old, bool check, Reservation *r);
   // Replacing values.  First find what there is now, which reads from disk to compare the key.  Returns -1 on an error.

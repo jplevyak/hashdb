@@ -203,6 +203,14 @@ int HashDB::open(int options) {
     for (auto g = all.rbegin(); g != all.rend() && !r; ++g) r = (*g)->open();
   } else
     r = open_slices(hdb);
+  if (!r && !all.empty()) {
+    hdb->cache_ = all[0]->header_->retention_ == RETENTION_CACHE;
+    for (Gen *g : all)
+      if (g->header_->retention_ != all[0]->header_->retention_) {
+        hdb->err("the slices were created with different retention");
+        r = -1;
+      }
+  }
   if (!r) {
     assert(!hdb->sync_thread_.joinable());
     hdb->exiting_ = 0;
@@ -373,6 +381,7 @@ static void *do_write_job(Writer *w) {
 int HashDB::write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback,
                   SyncMode mode) {
   HDB *hdb = ((HDB *)this);
+  if (hdb->cache_ && !write_adds_) return replace(key, nkeys, value_len, serializer, callback, mode);
   size_t s = hdb->current_write_slice_++ % hdb->slice_.size();
   if (!callback) return hdb->slice_[s]->write(key, nkeys, value_len, serializer, mode);
 #ifdef INCOMPLETE_REPLICATION_CODE
@@ -628,8 +637,11 @@ int HashDB::close() {
     }
   }
   if (hdb->batch_reader_) hdb->batch_reader_->stop();
-  if (hdb->thread_pool_allocated_) thread_pool_.reset();  // completes the outstanding operations
-  hdb->batch_reader_.reset();                             // which may have tried to use it
+  if (hdb->thread_pool_allocated_ && thread_pool_) {
+    thread_pool_->stop();  // completes the outstanding operations, which may use thread_pool_
+    thread_pool_.reset();
+  }
+  hdb->batch_reader_.reset();  // which these may have tried to use
   int res = close_slices(hdb);
   hdb->mutex_.lock();
   hdb->io_pool_.reset();
@@ -786,6 +798,7 @@ void fail(const char *str, ...) {
 }
 
 int HashDB::write(uint64_t *key, int nkeys, const void *data, int len, WriteCallback callback, SyncMode mode) {
+  if (((HDB *)this)->cache_ && !write_adds_) return replace(key, nkeys, data, len, callback, mode);
   return write(
       key, nkeys, len,
       [data, len](std::span<uint8_t> buf) {
@@ -796,6 +809,7 @@ int HashDB::write(uint64_t *key, int nkeys, const void *data, int len, WriteCall
 }
 
 int HashDB::write(uint64_t key, const void *data, int len, WriteCallback callback, SyncMode mode) {
+  if (((HDB *)this)->cache_ && !write_adds_) return replace(key, data, len, callback, mode);
   // without a callback the caller cannot know when "data" may be reused, so copy it before returning
   if (!callback) return write(&key, 1, data, len, nullptr, mode);
   uint64_t *k = new uint64_t(key);
