@@ -49,15 +49,23 @@ struct FoundIndexes {
   int n{0};
   Index index[MAX];
   const Data *data[MAX];
+  const Data *moved_to[MAX];  // for one on disk which is being moved, the copy, see drop_moving()
+  bool moving{false};         // there are any of these
   uint64_t committed;  // Gen::committed_ for these
   std::atomic<uint32_t> *pin[WRITE_BUFFERS]{};
 
   FoundIndexes() {}
   FoundIndexes(const FoundIndexes &) = delete;
   ~FoundIndexes() { unpin(); }
-  void add(const Index &i, const Data *d) {
+  void clear() {
+    n = 0;
+    moving = false;
+  }
+  void add(const Index &i, const Data *d, const Data *moved = nullptr) {
     assert(n < MAX);
     index[n] = i;
+    moved_to[n] = moved;
+    if (moved) moving = true;
     data[n++] = d;
   }
   void unpin() {
@@ -100,6 +108,7 @@ struct DataRead {
   bool from_disk{false};
   bool unverified{false};  // it may have been overwritten before a crash
   bool ok{true}, hash_ok{true};
+  bool overwritten{false};  // since the lookup, so if the record was moved then another finds it
   Data *data{nullptr};  // if not from_disk: null if it is gone, or BAD_DATA
 };
 
@@ -240,7 +249,17 @@ class Gen {
   // be done, as the buffer is not written to disk until then.
   int reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r);
   void complete(const Reservation &r, uint64_t value_len, const HashDB::SerializeFn &serializer);
-  int reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r);
+  // If "check" and the record is not in use for any of the keys then returns 1, and does nothing.
+  int reserve_remove(uint64_t *key, int nkeys, Index *i, Reservation *r, bool check = false);
+  int remove(const Data *d, HashDB::SyncMode mode);
+  // Write a record which was read from disk again, so that it is not overwritten.  The old one is no longer used once the
+  // copy is complete, and after a crash exactly one of them is.  Returns 0 on success, 1 if there is nothing to do as
+  // it is not in use or is about to be overwritten, and -1 on an error.  As for writes this is in two parts.
+  int relocate(const DataRead &r);
+  int reserve_move(const DataRead &from, Reservation *r);  // needs the lock
+  void complete_move(const DataRead &from, const Reservation &r);
+  bool in_use(uint64_t key, const Index &i);
+  Data *find_moved(const Data *d);
   void complete(const Reservation &r);
   Data *read_data(const Index *i);
   DataRead begin_read(const Index *i);
@@ -257,6 +276,7 @@ class Gen {
   void find(uint64_t key, FoundIndexes &found, F &&step);
   void find_locked(uint64_t key, FoundIndexes &found);
   void drop_incomplete(FoundIndexes &found);
+  void drop_moving(FoundIndexes &found);
   void pin(FoundIndexes &found);
   void wait_for_readers(const WriteBuffer &b);
   void wait_for_writers(WriteBuffer &b);
@@ -265,7 +285,7 @@ class Gen {
   void begin_read(uint64_t key, std::vector<DataRead> &reads);
   bool might_exist(uint64_t key);
   Data *end_read(DataRead &r, bool ok);
-  WriteBuffer *get_buffer(int nkeys, uint64_t data_len);
+  WriteBuffer *get_buffer(int nkeys, uint64_t data_len, int log_entries = 1);
 
   IndexShard &sector_shard(int s) { return shard_[s % INDEX_LOCKS]; }
   IndexShard &key_shard(uint64_t key) { return sector_shard(key_to_sector(key)); }
@@ -305,7 +325,7 @@ class Gen {
   void init_sector(int s);
   int delete_bucket_element(int e, int b);
   int delete_overflow_element(int e, int p, int b);
-  void reserve_log_space(int nkeys);
+  void reserve_log_space(int nkeys, int entries = 1);
   void insert_log(uint64_t *key, int nkeys, Index *i);
   int key_to_bucket(uint64_t key) { return ((uint32_t)key) % buckets_; }
   int sector_has_space(int s);
@@ -357,19 +377,24 @@ inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
   const uint16_t tag = KEY2TAG(key);
   const std::atomic<uint64_t> &state = sector_state_[s];
   Index removed[MAX_REMOVED];
+  const Data *moved_to[MAX_REMOVED];
   int nremoved;
   auto load = [&](int e) { return std::bit_cast<Index>(load_acquire(((const uint64_t *)raw_index_)[e])); };
   auto check = [&](const Index &i) {
     if (i.tag_ != tag || !i.size_) return;
     for (int r = 0; r < nremoved; r++)
-      if (removed[r].offset_ == i.offset_ && removed[r].phase_ == i.phase_) return;
+      if (removed[r].offset_ == i.offset_ && removed[r].phase_ == i.phase_) {
+        if (moved_to[r]) found.add(i, nullptr, moved_to[r]);
+        return;
+      }
     found.add(i, nullptr);
   };
   for (int tries = 0; tries < 4; tries++) {
     const uint64_t before = state.load(std::memory_order_acquire);
     if (before & SECTOR_CHANGE) return false;  // with the mutex waits for the change
     step(0);
-    found.n = nremoved = 0;
+    found.clear();
+    nremoved = 0;
     // The links may be changing, here and below, so do not rely on these ending.  They are always to a valid node.
     int nodes = 0;
     for (uint64_t n = before & SECTOR_LOOKASIDE; n;) {
@@ -380,6 +405,7 @@ inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
         const Data *d = (const Data *)load_acquire(node.data);
         if (i.next_ || !d) {
           if (nremoved == MAX_REMOVED) return false;
+          moved_to[nremoved] = d;
           removed[nremoved++] = i;
         } else {
           if (found.n == FoundIndexes::MAX / 2) return false;
@@ -406,7 +432,7 @@ inline bool Gen::find_unlocked(uint64_t key, FoundIndexes &found, F &&step) {
     if (found.n && found.data[0]) pin(found);
     step(2);
     if (state.load(std::memory_order_relaxed) == before) {
-      if (found.n && found.data[0]) drop_incomplete(found);
+      if (found.moving || (found.n && found.data[0])) drop_incomplete(found);
       return true;
     }
     found.unpin();
@@ -430,13 +456,19 @@ inline void Gen::find(uint64_t key, FoundIndexes &found, F &&step) {
 template <typename F>
 inline void Gen::begin_read(uint64_t key, std::vector<DataRead> &reads, F &&step) {
   FoundIndexes found;
+  // If this has passed an entry before the lookup then it was not moved, as that is completed before this, see
+  // reserve_move().  Otherwise look again, see read().
+  const uint64_t before = submitted_;
   find(key, found, step);
   step(3);
   for (int i = 0; i < found.n; i++) {
     if (found.data[i])
       reads.push_back(begin_buffer_read(found.index[i], found.data[i]));
-    else
+    else {
       reads.push_back(begin_disk_read(found.index[i], found.committed));
+      DataRead &r = reads.back();
+      if (r.overwritten && before > r.position + data_size_) r.overwritten = false;
+    }
   }
   found.unpin();
   for (auto &r : reads)

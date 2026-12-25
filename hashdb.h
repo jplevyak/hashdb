@@ -88,7 +88,7 @@ class HashDB {
   int write(uint64_t *key, int nkeys, const void *data, int len, SyncMode mode);
   int write(uint64_t key, const void *data, int len, SyncMode mode);
 
-  // Remove mapping for all keys of old_data, a result of HashDB::read
+  // Remove mapping for all keys of old_data, a result of HashDB::read, which must not have been changed.
   // Returns 0 on success, -1 on an error, including if read only.
   int remove(void *old_data, WriteCallback callback = nullptr, SyncMode mode = SyncMode::Async);
   int remove(void *old_data, SyncMode mode);

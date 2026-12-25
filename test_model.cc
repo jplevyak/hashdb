@@ -1,7 +1,7 @@
 // Checks the memory ordering for reading the index without a lock, which testing on x86 can not as the CPU hides most
 // mistakes, and ThreadSanitizer can not as all of the accesses are atomic.
 //
-// This is a model with the same steps and ordering as Gen::find_unlocked(), Gen::pin(), Gen::drop_incomplete(),
+// This is a model with the same steps and ordering as Gen::find_unlocked(), Gen::pin(), Gen::drop_incomplete(), Gen::drop_moving(),
 // SectorWriter, Gen::insert_lookaside(), Gen::delete_lookaside(), Gen::complete(), Gen::wait_for_readers(),
 // Gen::set_committed(), Gen::write_buffer() and Gen::finish_read(), so change it with those.  It tries every value which the C++ memory model
 // allows each load to return, however old, and then weakens the ordering of each step in turn, which must fail.
@@ -31,7 +31,7 @@ static View join(View a, const View &b) {
 struct Orders {
   Order entry_store = SYNC, entry_load = SYNC, state_end = SYNC, state_load = SYNC, committed_store = SYNC,
         committed_load = SYNC, write_fence = SYNC, read_fence = SYNC, node_store = SYNC, node_load = SYNC,
-        magic_store = SYNC, magic_load = SYNC, pin_fence = SYNC, reuse_fence = SYNC, unpin = SYNC;
+        magic_store = SYNC, magic_load = SYNC, submitted_store = SYNC, submitted_load = SYNC, pin_fence = SYNC, reuse_fence = SYNC, unpin = SYNC;
   bool check_state = true, committed_before_check = true, pin_before_check = true;
 };
 static Orders orders;
@@ -102,7 +102,7 @@ struct Reader {
 };
 
 const int HEAD = 0xff, CHANGE = 0x100;  // the first node in the lookaside, 1 or 2, and the version
-const int EMPTY = 0, KEY = 1, OTHER = 2;
+const int EMPTY = 0, KEY = 1, OTHER = 2, MOVED = 3;  // the last is an entry for the key, of the copy
 
 // With a list of nodes in the lookaside.
 static void init(Writer &w, int head, int e0, int e1, int node1 = OTHER, int next1 = 0, int node2 = OTHER) {
@@ -128,7 +128,7 @@ static void change(Writer &w, const std::function<void()> &f) {
 }
 
 struct Found {
-  int n, committed;
+  int n, committed, moved;
 };
 
 static void find_nodes(Reader &r, int head, Order order, Found *found) {
@@ -142,9 +142,13 @@ static bool find_unlocked(Reader &r, Found *found) {
   for (int tries = 0; tries < 2; tries++) {
     int before = r.load(STATE, orders.state_load);
     if (before & CHANGE) return false;
-    found->n = 0;
+    found->n = found->moved = 0;
     find_nodes(r, before & HEAD, orders.node_load, found);
-    for (auto e : {ENTRY0, ENTRY1}) found->n += r.load(e, orders.entry_load) == KEY;
+    for (auto e : {ENTRY0, ENTRY1}) {
+      int i = r.load(e, orders.entry_load);
+      found->n += i == KEY;
+      found->moved += i == MOVED;
+    }
     if (orders.committed_before_check) found->committed = r.load(COMMITTED, orders.committed_load);
     bool same = r.load(STATE, RELAXED) == before || !orders.check_state;
     if (!orders.committed_before_check) found->committed = r.load(COMMITTED, orders.committed_load);
@@ -157,9 +161,13 @@ static Found find(Reader &r, const Writer &w) {
   Found found;
   if (find_unlocked(r, &found)) return found;
   r.lock(w);
-  found.n = 0;
+  found.n = found.moved = 0;
   find_nodes(r, r.load(STATE, RELAXED) & HEAD, RELAXED, &found);
-  for (auto e : {ENTRY0, ENTRY1}) found.n += r.load(e, RELAXED) == KEY;
+  for (auto e : {ENTRY0, ENTRY1}) {
+    int i = r.load(e, RELAXED);
+    found.n += i == KEY;
+    found.moved += i == MOVED;
+  }
   found.committed = r.load(COMMITTED, RELAXED);
   return found;
 }
@@ -268,6 +276,31 @@ static const std::vector<Test> tests = {
      [](Reader &r, const Writer &w) {
        return !find(r, w).n || !r.load(MAGIC, orders.magic_load) || r.load(RECORD, RELAXED) == 1;
      }},
+    {"a record which is moved is always found once, and if its old position had been passed before the lookup then the copy",
+     [](Writer &w) {
+       init(w, 0, OTHER, KEY);
+       w.init(MAGIC, 0);
+       w.init(RECORD, 0);
+       w.init(SUBMITTED, 0);
+       change(w, [&] {  // one node for the two, as these are added and removed together
+         w.store(NODE1, KEY, orders.node_store);
+         set_head(w, 1);
+       });
+       w.store(RECORD, 1, RELAXED);
+       w.store(MAGIC, 1, orders.magic_store);
+       change(w, [&] {
+         w.store(ENTRY1, MOVED, orders.entry_store);
+         set_head(w, 0);
+       });
+       w.store(SUBMITTED, 1, orders.submitted_store);
+     },
+     [](Reader &r, const Writer &w) {
+       bool passed = r.load(SUBMITTED, orders.submitted_load);
+       Found f = find(r, w);
+       if (f.moved) return f.moved == 1 && !f.n;
+       if (f.n == 2 && r.load(MAGIC, orders.magic_load)) return r.load(RECORD, RELAXED) == 1;
+       return (f.n == 1 || f.n == 2) && !passed;  // the old one
+     }},
     {"a write buffer is not reused while a record is being read from it",
      [](Writer &w) {
        init(w, 1, OTHER, EMPTY, KEY);
@@ -347,6 +380,8 @@ int main() {
   weaken("relaxed load of nodes in the lookaside", [] { orders.node_load = RELAXED; });
   weaken("relaxed store on completing a record", [] { orders.magic_store = RELAXED; });
   weaken("relaxed load of whether a record is complete", [] { orders.magic_load = RELAXED; });
+  weaken("relaxed store of the submitted position", [] { orders.submitted_store = RELAXED; });
+  weaken("relaxed load of the submitted position before a lookup", [] { orders.submitted_load = RELAXED; });
   weaken("no fence after pinning a buffer", [] { orders.pin_fence = RELAXED; });
   weaken("no fence before checking for pins", [] { orders.reuse_fence = RELAXED; });
   weaken("relaxed unpin", [] { orders.unpin = RELAXED; });

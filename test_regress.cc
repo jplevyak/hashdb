@@ -26,7 +26,18 @@ using Mode = HashDB::SyncMode;
 using Hits = std::vector<HashDB::Extent>;
 
 static const uint64_t SIZE = 100000000;
+#if defined(__SANITIZE_THREAD__)
+#define SLOW 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define SLOW 1
+#endif
+#endif
+#ifdef SLOW  // most of all to fork
+static const int TIMEOUT = 180;  // seconds
+#else
 static const int TIMEOUT = 60;  // seconds
+#endif
 
 #define CHECK(_c)                                                  \
   do {                                                             \
@@ -40,6 +51,19 @@ static const int TIMEOUT = 60;  // seconds
 static std::function<void()> during_read;
 static std::atomic<off_t> hold_offset{-1};
 static std::atomic<int> held{0};
+
+// Power loss after a number of writes, some or all of those which were not synced are lost.
+struct UnsyncedWrite {
+  int fd;
+  off_t offset;
+  std::vector<char> old;
+};
+static std::vector<UnsyncedWrite> unsynced;
+static std::mutex unsynced_mutex;
+static int writes_left = -1;  // < 0 for never
+static int lose = 0;          // of each 2 sectors
+static off_t lose_from = 0;   // only from this offset
+static bool real_sync = true;  // not needed if the power loss is emulated
 
 // Emulate a drive with 4KB sectors: report the alignment it needs, and fail I/O without it.
 static uint64_t sector = 0;  // 0 is that of the actual drive
@@ -77,21 +101,9 @@ extern "C" ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
     f();
   }
   ssize_t r = syscall(SYS_pread64, fd, (char *)buf + first, count - first, offset + first);
+  if (!real_sync) std::lock_guard<std::mutex> lock(unsynced_mutex);  // never returns after the power has failed
   return r < 0 ? r : r + first;
 }
-
-// Power loss after a number of writes, some or all of those which were not synced are lost.
-struct UnsyncedWrite {
-  int fd;
-  off_t offset;
-  std::vector<char> old;
-};
-static std::vector<UnsyncedWrite> unsynced;
-static std::mutex unsynced_mutex;
-static int writes_left = -1;  // < 0 for never
-static int lose = 0;          // of each 2 sectors
-static off_t lose_from = 0;   // only from this offset
-static bool real_sync = true;  // not needed if the power loss is emulated
 
 static void before_write(int fd, size_t count, off_t offset) {
   std::lock_guard<std::mutex> lock(unsynced_mutex);
@@ -2139,6 +2151,412 @@ static bool index_has(Gen *g, uint64_t key) {
   return g->find_unlocked(key, found, [](int) {}) && found.n && !found.data[0];
 }
 
+// Moving a record.  Returns as for Gen::relocate(), or 1 if it is not on disk.
+static DataRead read_for_move(Gen *g, uint64_t key) {
+  std::vector<DataRead> reads;
+  g->begin_read(key, reads);
+  CHECK(reads.size() <= 1);
+  if (reads.empty()) return {};
+  DataRead r = reads[0];
+  if (!r.from_disk) {
+    if (r.data) delete_aligned(r.data);
+    return {};
+  }
+  g->read_from_disk(r);
+  if (!g->finish_read(r)) r.from_disk = false;  // and it was freed
+  return r;
+}
+
+static int move(Gen *g, uint64_t key) {
+  DataRead r = read_for_move(g, key);
+  if (!r.from_disk) return 1;
+  int res = g->relocate(r);
+  delete_aligned(r.buf);
+  return res;
+}
+
+static Gen *first_gen(HashDB *db) { return ((HDB *)db)->slice_[0]->gen_[0].get(); }
+
+// Write about this many bytes, with other keys.  These have tags which others here do not, and are in other sectors than 5.
+static void fill(HashDB *db, uint64_t bytes, uint64_t *n) {
+  std::string v(60000, 'f');
+  Gen *g = first_gen(db);
+  for (uint64_t i = 0; i < bytes; i += v.size()) {
+    uint64_t key;
+    do {
+      ++*n;
+      key = (0x8000 + *n % 0x7000) << 48 | (1000000 + *n);
+    } while (g->key_to_sector(key) == g->key_to_sector(5));
+    CHECK(!put(db, key, v));
+  }
+}
+
+static void move_record() {
+  auto db = open_db();
+  Gen *g = first_gen(db.get());
+  uint64_t keys[] = {7, 8, 9}, n = 0;
+  std::string v(5000, 'v');
+  auto check = [&] {
+    for (uint64_t k : keys) CHECK(has(db.get(), k, v));
+    Hits hits, older;
+    std::vector<uint64_t> found;
+    CHECK(!db->read(8, hits) && hits.size() == 1 && !db->get_keys(hits[0].data, found));
+    CHECK(found == std::vector<uint64_t>({7, 8, 9}));
+    CHECK(!db->next(8, hits[0].data, older) && older.empty());
+    db->free_chunk(hits[0].data);
+  };
+  CHECK(!db->write(keys, 3, v.data(), v.size()));
+  CHECK(move(g, 7) == 1);  // in the buffer
+  CHECK(!put(db.get(), 1, "", Mode::Flush));
+  for (int i = 0; i < 12; i++) {  // 3 passes
+    CHECK(!put(db.get(), 1, "", Mode::Flush));
+    uint32_t before = index_entry(g, 7).offset_;
+    CHECK(!move(g, keys[i % 3]));
+    check();
+    CHECK(move(g, 7) == 1);
+    if (i % 2) CHECK(!put(db.get(), 1, "", Mode::Flush));
+    fill(db.get(), SIZE / 4, &n);
+    check();
+    CHECK(!put(db.get(), 1, "", Mode::Flush) && index_entry(g, 7).offset_ != before);
+    if (i % 4 == 3) {
+      CHECK(!db->close());
+      db = open_db();
+      g = first_gen(db.get());
+      check();
+    }
+  }
+  CHECK(!put(db.get(), 1, "", Mode::Flush) && !g->lookaside_count_ && g->pending_inserts_.empty());
+  // With only the log and data to recover from.
+  CHECK(!db->close());
+  crash_after([&] {
+    auto db = open_db();
+    CHECK(!move(first_gen(db.get()), 7) && !put(db.get(), 2, "", Mode::Flush));
+    db.release();
+  });
+  db = open_db();
+  check();
+  CHECK(!db->close());
+  // A corrupt record is not moved, as the copy would be valid.
+  db = open_db();
+  CHECK(!put(db.get(), 50, v, Mode::Flush));
+  g = first_gen(db.get());
+  DataRead r = read_for_move(g, 50);
+  CHECK(r.from_disk);
+  ((char *)r.buf)[3000] ^= 1;
+  CHECK(g->relocate(r) == -1);
+  ((char *)r.buf)[3000] ^= 1;
+  CHECK(!g->relocate(r) && g->relocate(r) == 1);  // only once
+  CHECK(!db->reinitialize() && g->relocate(r) == 1 && get(db.get(), 50) == 1);
+  delete_aligned(r.buf);
+}
+
+// Recover moves from the log, which is small so that parts of it are written.
+static void move_in_log() {
+  auto open_small = [] {
+    auto db = HashDB::create();
+    db->init_data_per_index_ = 32768;
+    CHECK(!db->slice(".", 64 << 20) && !db->open());
+    return db;
+  };
+  for (int n = 40; n < 800; n += 60) {
+    auto db = open_small();
+    CHECK(!db->reinitialize() && !put(db.get(), 1, "value", Mode::Flush) && !put(db.get(), 2, "removed", Mode::Flush));
+    CHECK(!db->close());
+    crash_after([&] {
+      auto db = open_small();
+      Gen *g = first_gen(db.get());
+      CHECK(!move(g, 1) && !move(g, 2) && !put(db.get(), 9, "", Mode::Flush) && !move(g, 1) && !put(db.get(), 3, ""));
+      for (int i = 0; i < n; i++) {
+        Hits hits;
+        CHECK(!db->read(i ? 3 : 2, hits));
+        for (auto &h : hits) CHECK(!db->remove(h.data));
+        for (auto &h : hits) db->free_chunk(h.data);
+        if (i) CHECK(!put(db.get(), 3, ""));
+      }
+      CHECK(!put(db.get(), 9, "", Mode::Flush));
+      db.release();
+    });
+    db = open_small();
+    CHECK(has(db.get(), 1, "value") && get(db.get(), 2) == 1 && get(db.get(), 3) == 0);
+    CHECK(!db->close());
+  }
+}
+
+// Until the copy is complete reads find the old record, and remove() waits for it.
+static void move_while_copying() {
+  auto db = open_db();
+  Gen *g = first_gen(db.get());
+  std::string v(5000, 'v');
+  // The number found with the mutex, and whether it is the old one.
+  auto locked = [&](uint64_t key) {
+    FoundIndexes found;
+    std::lock_guard<std::mutex> lock(g->key_shard(key).mutex);
+    g->find_locked(key, found);
+    g->pin(found);
+    g->drop_incomplete(found);
+    return std::make_pair(found.n, found.n && !found.data[0]);
+  };
+  for (uint64_t key : {10, 11}) {
+    CHECK(!put(db.get(), key, v, Mode::Flush));
+    DataRead r = read_for_move(g, key);
+    CHECK(r.from_disk);
+    Hits handle;
+    CHECK(!db->read(key, handle));
+    Reservation res;
+    {
+      std::lock_guard<std::mutex> lock(g->mutex_);
+      CHECK(!g->reserve_move(r, &res));
+    }
+    CHECK(has(db.get(), key, v) && move(g, key) == 1 && locked(key) == std::make_pair(1, true));
+    if (key == 11) {  // without a remove
+      g->complete_move(r, res);
+      CHECK(has(db.get(), key, v) && locked(key) == std::make_pair(1, false));
+      CHECK(!db->remove(handle[0].data) && get(db.get(), key) == 1 && !locked(key).first);
+      delete_aligned(r.buf);
+      db->free_chunk(handle[0].data);
+      break;
+    }
+    std::atomic<bool> removed{false};
+    std::thread t([&] {
+      CHECK(!db->remove(handle[0].data));
+      removed = true;
+    });
+    usleep(50000);
+    CHECK(!removed && has(db.get(), key, v));
+    g->complete_move(r, res);
+    t.join();
+    CHECK(get(db.get(), key) == 1);
+    CHECK(!put(db.get(), 1, "", Mode::Flush) && get(db.get(), key) == 1);
+    delete_aligned(r.buf);
+    db->free_chunk(handle[0].data);
+  }
+  CHECK(!db->close());
+  db = open_db();
+  CHECK(get(db.get(), 10) == 1 && get(db.get(), 11) == 1);
+}
+
+// Remove a record with what was read before it was moved.
+static void remove_moved() {
+  for (int state = 0; state < 6; state++) {
+    auto db = open_db();
+    Gen *g = first_gen(db.get());
+    CHECK(!db->reinitialize());
+    uint64_t keys[] = {1, 2};
+    std::string v(3000, 'v');
+    CHECK(!db->write(keys, 2, v.data(), v.size(), Mode::Flush));
+    Hits old;
+    CHECK(!db->read(2, old));
+    auto move_all = [&](Mode mode) { CHECK(!move(g, 1) && !put(db.get(), 9, "", mode)); };
+    if (state == 0) move_all(Mode::Async);  // in the buffer
+    if (state >= 1) move_all(Mode::Flush);  // on disk
+    if (state == 2) move_all(Mode::Async);  // twice
+    if (state == 3) {                       // with others which have not moved, one with the same value
+      CHECK(!put(db.get(), 1, v) && !put(db.get(), 2, "other", Mode::Flush));
+    }
+    if (state == 4) {  // already removed
+      Hits now;
+      CHECK(!db->read(1, now) && !db->remove(now[0].data));
+      db->free_chunk(now[0].data);
+      CHECK(get(db.get(), 1) == 1);
+    }
+    auto check = [&] {
+      if (state == 3)
+        CHECK(has(db.get(), 1, v) && has(db.get(), 2, "other"));
+      else
+        CHECK(get(db.get(), 1) == 1 && get(db.get(), 2) == 1);
+    };
+    std::atomic<int> done{0};
+    if (state == 5) {
+      CHECK(!db->remove(old[0].data, [&](int r) { done += r ? 100 : 1; }, Mode::Flush));
+      wait_for(done, 1);
+    } else
+      CHECK(!db->remove(old[0].data, Mode::Flush));
+    check();
+    CHECK(!db->remove(old[0].data));  // again
+    check();
+    db->free_chunk(old[0].data);
+    CHECK(!put(db.get(), 9, "", Mode::Flush));
+    check();
+    CHECK(!g->lookaside_count_ && g->pending_inserts_.empty());
+    CHECK(!db->close());
+    db = open_db();
+    check();
+  }
+}
+
+// There may be no other entry in the index for the copy.
+static void move_in_full_sector() {
+  auto db = open_db();
+  Gen *g = first_gen(db.get());
+  std::vector<uint64_t> keys;
+  for (uint64_t i = 1; !put(db.get(), i << 48 | 5, std::to_string(i)); i++) keys.push_back(i << 48 | 5);
+  CHECK(keys.size() > 8 && !put(db.get(), 1000, "", Mode::Flush));
+  uint64_t n = 0;
+  auto check = [&] {
+    for (uint64_t k : keys) CHECK(has(db.get(), k, std::to_string(k >> 48)));
+  };
+  for (int i = 0; i < 6; i++) {
+    for (uint64_t k : keys) CHECK(!move(g, k));
+    check();
+    CHECK(put(db.get(), 100ull << 48 | 5, "") == -1);
+    fill(db.get(), SIZE / 3, &n);
+    CHECK(!put(db.get(), 1000 + i, "", Mode::Flush));
+    check();
+  }
+  CHECK(!db->close());
+  crash_after([&] {
+    auto db = open_db();
+    for (uint64_t k : keys) CHECK(!move(first_gen(db.get()), k));
+    CHECK(!put(db.get(), 2000, "", Mode::Flush));
+    db.release();
+  });
+  db = open_db();
+  check();
+}
+
+// The old record is overwritten while it is being read, but the value was moved so must be found.
+static void move_while_reading() {
+  for (int uring : {-1, 4}) {
+    auto db = HashDB::create();
+    if (uring >= 0) db->io_uring_threads_ = uring;
+    CHECK(!db->slice(".", SIZE) && !db->open() && !db->reinitialize());
+    if (uring >= 0 && !((HDB *)db.get())->batch_reader_) continue;
+    Gen *g = first_gen(db.get());
+    std::string v(20000, 'v');
+    uint64_t n = 0;
+    CHECK(!put(db.get(), 1, v, Mode::Flush));
+    fill(db.get(), SIZE / 2, &n);
+    int calls = 0;
+    std::function<void()> f = [&] {
+      CHECK(!move(g, 1));
+      uint64_t old = g->submitted_;
+      fill(db.get(), SIZE * 2 / 3, &n);
+      CHECK(g->submitted_ > old + SIZE / 2);
+      calls++;
+    };
+    if (uring < 0) {
+      during_read = f;
+      CHECK(has(db.get(), 1, v));
+    } else {
+      before_submit = f;
+      auto results = get_many(db.get(), {1});
+      CHECK(results[0].result == 0 && results[0].values.size() == 1 && results[0].values[0] == v);
+    }
+    CHECK(calls == 1);
+  }
+}
+
+// Reads always find exactly one, while records are moved, removed with old handles and overwritten.
+static void move_concurrently() {
+  auto db = HashDB::create();
+  db->write_buffer_size_ = 256 << 10;
+  db->init_data_per_index_ = 1024;
+  CHECK(!db->slice(".", 24 << 20) && !db->open());
+  Gen *g = first_gen(db.get());
+  const int KEYS = 60, REMOVED = 6;  // the first are also removed
+  auto value = [](uint64_t k) { return std::string(200 + k * 97 % 9000, 'a' + k % 26); };
+  for (uint64_t k = 0; k < KEYS; k++) CHECK(!put(db.get(), k, value(k), Mode::Flush));
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> reads{0}, moves{0}, removes{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(t);
+      while (!stop) {
+        uint64_t k = rng() % KEYS;
+        std::string v;
+        int r = get(db.get(), k, &v);
+        CHECK(r == 0 || (k < REMOVED && r == 1));
+        if (!r) CHECK(v == value(k));
+        reads++;
+      }
+    });
+  for (int t = 0; t < 2; t++)
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(100 + t);
+      while (!stop) {
+        int r = move(g, rng() % KEYS);
+        CHECK(r >= 0);
+        moves += !r;
+        usleep(100);  // else there is little else written
+      }
+    });
+  threads.emplace_back([&] {
+    std::mt19937_64 rng(200);
+    while (!stop) {
+      uint64_t k = rng() % REMOVED;
+      Hits hits;
+      CHECK(!db->read(k, hits) && hits.size() == 1);
+      usleep(rng() % 3000);
+      CHECK(!db->remove(hits[0].data, rng() % 20 ? Mode::Async : Mode::Flush));
+      db->free_chunk(hits[0].data);
+      CHECK(get(db.get(), k) == 1 && !put(db.get(), k, value(k)));
+      removes++;
+    }
+  });
+  uint64_t n = 0, start = g->submitted_;
+  for (int i = 0; i < 40; i++) {  // 5 passes
+    CHECK(!put(db.get(), 999, "", Mode::Flush));
+    for (uint64_t k = 0; k < KEYS; k++) move(g, k);
+    fill(db.get(), 3 << 20, &n);
+  }
+  CHECK(g->submitted_ > start + 4 * g->data_size_);
+  stop = true;
+  for (auto &t : threads) t.join();
+  printf("%lu reads, %lu moves, %lu removes\n", reads.load(), moves.load(), removes.load());
+  CHECK(!db->close());
+  db = HashDB::create();
+  db->write_buffer_size_ = 256 << 10;
+  CHECK(!db->slice(".") && !db->open());
+  for (uint64_t k = 0; k < KEYS; k++) CHECK(has(db.get(), k, value(k)));
+}
+
+// Durable values are moved, and then the power fails.  Exactly one of each must be found.
+static void move_crash() {
+  real_sync = false;
+  const int KEYS = 40;
+  auto value = [](uint64_t k) { return std::string(100 + k * 997 % 20000, 'a' + k % 26); };
+  auto open_small = [] {
+    auto db = HashDB::create();
+    db->init_data_per_index_ = 512;
+    CHECK(!db->slice(".", 64 << 20) && !db->open());
+    return db;
+  };
+  int crashed = 0;
+  for (lose = 0; lose <= 2; lose++)
+    for (int writes = 1; writes < 20; writes += 1 + writes / 8) {
+      auto db = open_small();
+      CHECK(!db->reinitialize());
+      for (uint64_t k = 0; k < KEYS; k++) CHECK(!put(db.get(), k, value(k), Mode::Flush));
+      off_t data_offset = first_gen(db.get())->data_offset_;
+      CHECK(!db->close());
+      fflush(stdout);
+      pid_t pid = fork();
+      if (!pid) {
+        alarm(TIMEOUT);
+        auto db = open_small();
+        if (lose == 2 && writes % 2) lose_from = data_offset;  // none of the index
+        writes_left = writes;
+        uint64_t n = 0;
+        for (int i = 0; i < 30; i++) {
+          for (uint64_t k = i % 4; k < KEYS; k += 4) CHECK(move(first_gen(db.get()), k) >= 0);
+          fill(db.get(), 1 << 20, &n);
+          if (i % 5 == writes % 7) CHECK(!put(db.get(), 999, "", Mode::Flush));
+        }
+        _exit(3);
+      }
+      int status = -1;
+      CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+      CHECK(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3);
+      crashed += !WEXITSTATUS(status);
+      db = open_small();
+      for (uint64_t k = 0; k < KEYS; k++) CHECK(has(db.get(), k, value(k)));
+      CHECK(!db->close());
+    }
+  lose = 0;
+  CHECK(crashed > 20);
+}
+
 // A buffer is not reused while a value is being read from it, and a value is not read from a buffer which was.
 static void read_while_reusing() {
   auto db = open_db();
@@ -2291,6 +2709,8 @@ static const std::map<std::string, void (*)()> tests = {
     T(changing_lookaside), T(changing_buffer),
     T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
     T(chain_while_copying), T(chain_after_throw), T(reinitialize_crash), T(index_before_data),
+    T(move_record), T(move_in_log), T(move_while_copying), T(remove_moved), T(move_in_full_sector), T(move_while_reading),
+    T(move_concurrently), T(move_crash),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
 #undef T
 };

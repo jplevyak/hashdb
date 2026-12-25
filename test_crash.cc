@@ -1,6 +1,7 @@
 // Simulated power loss.  Writes to disk are intercepted, and at a random one the power fails: a random selection of
 // the sectors written since the last sync are reverted.  Then the database is opened and must have
 //   - every write which was durable (unless since overwritten), and no remove which was durable undone
+//   - every value which was moved, exactly once
 //   - only values which were written, at most once, and none which were already found to be lost
 // This is repeated on the same database, with several databases in parallel, half of which are on an emulated drive
 // with 4KB sectors (and occasionally moved to one with 512 byte sectors).
@@ -233,25 +234,36 @@ static std::unique_ptr<HashDB> open_db(const Config &c) {
 
 // Operations are recorded when complete.  A durable operation makes durable all those completed before it started.
 static std::mutex done_mutex;
-static std::vector<std::pair<int, KeyState>> done;
+struct Done {
+  int key;
+  KeyState state;
+  uint64_t position;  // of the copy if it was moved, otherwise 0
+};
+static std::vector<Done> done;
 static size_t durable;
 
-static void complete(int k, KeyState s, bool is_durable, size_t before) {
+static void now_durable(size_t before) {
+  for (; durable < before; durable++) {
+    auto &d = done[durable];
+    if (shared->state[d.key] < d.state) shared->state[d.key] = d.state;
+    if (shared->position[d.key] < d.position) shared->position[d.key] = d.position;
+  }
+}
+
+static void complete(int k, KeyState s, bool is_durable, size_t before, uint64_t position = 0) {
   std::lock_guard<std::mutex> lock(done_mutex);
-  done.push_back({k, s});
+  done.push_back({k, s, position});
   if (!is_durable) return;
   shared->state[k] = s;
-  for (; durable < before; durable++) {
-    auto [kk, ss] = done[durable];
-    if (shared->state[kk] < ss) shared->state[kk] = ss;
-  }
+  now_durable(before);
 }
 
 // These vary by round: few syncs leave much to be lost, and with records of the same size those which survived a
 // power loss are at positions where later ones could be expected.
 static int sync_interval = 10;
 static bool same_size = false;
-static std::atomic<long> batch_reads;
+static std::atomic<long> batch_reads, moves;
+static int move_interval = 0;
 
 static void read_many(HashDB *db, std::mt19937_64 &rng) {
   int n = shared->nkeys;
@@ -280,6 +292,28 @@ static void read_many(HashDB *db, std::mt19937_64 &rng) {
         "read many");
 }
 
+// Write a record again, while others may be moving or removing it.
+static void move(HashDB *db, int k) {
+  Gen *g = ((HDB *)db)->slice_[0]->gen_[0].get();
+  std::vector<DataRead> reads;
+  g->begin_read(key_of(k), reads);
+  for (auto &r : reads) {
+    if (!r.from_disk) {
+      if (r.data && r.data != BAD_DATA) delete_aligned(r.data);
+      continue;
+    }
+    g->read_from_disk(r);
+    Data *d = g->finish_read(r);
+    if (!d || d == BAD_DATA) continue;
+    uint64_t position = shared->total += size_to_length(d->size_);
+    int res = g->relocate(r);
+    delete_aligned(d);
+    CHECK(res >= 0, "move key %d", k);
+    if (!res) complete(k, DURABLE, false, 0, position);
+    moves += !res;
+  }
+}
+
 static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
   std::mt19937_64 rng(seed);
   std::vector<int> mine;
@@ -291,6 +325,8 @@ static void work(HashDB *db, const Config &c, uint64_t seed, int ops) {
     }
     int m = rng() % (2 * sync_interval);
     if (rng() % 20 == 0) read_many(db, rng);
+    if (move_interval && rng() % move_interval == 0 && shared->nkeys)
+      move(db, rng() % 2 ? rng() % shared->nkeys : std::max<int>(0, shared->nkeys - 1 - rng() % 100));
     Mode mode = m == 0 ? Mode::Flush : m == 1 ? Mode::Sync : Mode::Async;
     if (mine.size() && rng() % 4 == 0) {
       size_t i = rng() % mine.size();
@@ -345,6 +381,7 @@ static void workload(const Config &c, uint64_t seed) {
   lose = loss[rng() % 5];
   sync_interval = rng() % 2 ? 10 : 100000;
   same_size = rng() % 3 == 0;
+  move_interval = rng() % 3 * 4;
   // sometimes fail during recovery
   long n = rng() % 4 ? rng() % 200 : rng() % 6;
   {
@@ -367,9 +404,7 @@ static void workload(const Config &c, uint64_t seed) {
   for (int i = 0; i < nthreads; i++) threads.emplace_back(work, db.get(), c, rng(), ops);
   for (auto &t : threads) t.join();
   CHECK(!db->close(), "close");
-  for (size_t before = done.size(); durable < before; durable++)
-    if (shared->state[done[durable].first] < done[durable].second)
-      shared->state[done[durable].first] = done[durable].second;
+  now_durable(done.size());
   _exit(3);  // no power loss
 }
 

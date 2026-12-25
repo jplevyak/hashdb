@@ -48,7 +48,7 @@ struct KeyRead {
   std::shared_ptr<Batch> batch;
   size_t index;
   unsigned pending = 0;
-  bool error = false;
+  bool error = false, overwritten = false;
   std::vector<HashDB::Extent> hits;
 };
 
@@ -167,13 +167,23 @@ class Ring {
             ready_.push_back(new Op{k, g.get(), r});
           } else
             k->error = !add_hit(r.data, key, k->hits) || k->error;
+          k->overwritten = k->overwritten || r.overwritten;
         }
       }
     finish(k);
   }
 
+  // Something was overwritten during the read, but may have been moved.  This is rare, so do not use io_uring.
+  void read_again(KeyRead *k) {
+    for (auto &hit : k->hits) delete_aligned(PTR_TO_DATA(hit.data));
+    k->hits.clear();
+    k->error = false;
+    for (const auto &s : reader_->hdb_->slice_) k->error = s->read(k->batch->keys[k->index], k->hits) < 0 || k->error;
+  }
+
   void finish(KeyRead *k) {
     if (--k->pending) return;
+    if (k->overwritten) read_again(k);
     int result = k->error ? -1 : k->hits.empty();  // before these are moved
     k->batch->callback(k->index, result, std::move(k->hits));
     delete k;
@@ -222,6 +232,7 @@ class Ring {
     KeyRead *k = op->key_read;
     Data *d = op->gen->end_read(op->read, result >= 0 && (uint64_t)result == op->read.bytes);
     k->error = !add_hit(d, k->batch->keys[k->index], k->hits) || k->error;
+    k->overwritten = k->overwritten || op->read.overwritten;
     delete op;
     finish(k);
   }

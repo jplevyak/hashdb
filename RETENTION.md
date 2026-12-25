@@ -1,6 +1,6 @@
 # Keeping data: database and cache modes
 
-Status: step 1 is done, the rest is a proposal.
+Status: steps 1 and 2 are done, the rest is a proposal. Nothing moves records yet, other than tests.
 
 ## Summary
 
@@ -16,7 +16,7 @@ Both need the same thing, which is to move a record safely. The proposal is to b
 | Step | What | Size |
 |---|---|---|
 | 1 | **Done:** sync the data before the index which refers to it. This fixed a bug. | Small |
-| 2 | `relocate()`, and `remove()` of a record which has moved | Medium |
+| 2 | **Done:** `relocate()`, and `remove()` of a record which has moved | Medium |
 | 3 | `replace()`, to write a key without keeping the old value | Small, after step 2 |
 | 4 | Cache mode | Small, after step 2 |
 | 5 | Database mode | Large |
@@ -51,26 +51,28 @@ An entry in the index has the exact position, size and phase of its record. So a
 Each key in a record already has a `chain_[i].next_`, the position of an older value. On committing the record, `commit_data()` deletes the entry for that and inserts the new one. That is a move, and since it is a single record with a hash, after a crash either both have happened or neither.
 
 - **A flag** in the unused bits of `Data` marks a record as moved, so that `next()` does not take the old position for an older value.
-- **In the log**, a move is a remove and an insert. Both must be in the same log record, so the space for both is reserved together.
+- **In the log**, a move is a remove and an insert. Both must be in the same log record, so the space for both is reserved together. A record with so many keys that two entries do not fit in the buffer for the log can be written but not moved, which step 5 has to prevent.
 - **The index entry is changed in place.** Deleting and inserting could fail if the sector is full, and a move must not fail. For the same reason `check_index_space()` must not count it as another entry.
 
 ### Reading during a move
 
-The value is copied into the write buffer without the lock, as for other writes, and is not visible until it is complete. If the old entry were hidden from the start then a read could find neither. So a lookup which finds an incomplete moved record uses the old position. That is still intact, as a buffer is not written until all of its records are complete.
+The value is copied into the write buffer without the lock, as for other writes, and is not visible until it is complete. If the old entry were hidden from the start then a read could find neither. So a lookup which finds an incomplete moved record uses the old position. That is still intact, as a move is refused if the old position could be overwritten by the end of the buffer with the copy, or of the next one. With write buffers of 1MB that is the last 4MB before a record is overwritten.
+
+A read from disk can also be so slow that the old position is overwritten meanwhile. That was simply a miss, but now the value may have been moved. So the key is looked up again. This ends, as each time the write position has moved.
 
 ### Two moves, or a move and a remove, at once
 
-The check that the old entry is in use, and adding the new one, are done together with `Gen::mutex_`. Whichever is second finds that the old entry is gone, and does nothing.
+The check that the old entry is in use, and adding the new one, are done together with `Gen::mutex_`. Whichever is second finds that the old entry is gone. A move then does nothing, and a remove looks for the copy.
 
 ### Removing a record which has moved
 
 `remove(old_data)` finds the record by the position in the data which was read earlier. If it has moved since then, nothing is found, and the value would stay. This matters most for a database, where it would stay forever.
 
-If the old position is not in use, `remove()` should look for a copy: read what the key now has, and compare the keys and the value with `old_data`. A match can be removed, and the check repeated with the lock in case it has moved again. If the same value was written twice for a key it does not matter which is removed.
+If the old position is not in use, `remove()` looks for a copy: it reads what the key now has, and compares the keys and the value with `old_data`. Only records with the flag for a move are considered, so another write of the same value is not removed. A match is removed, and the check repeated with the lock in case it has moved again. If there are several copies of the same value for a key it does not matter which is removed.
 
 - This needs no change to the format, and no memory for a table of what was moved.
 - It costs a read from disk, but only if the record is no longer where it was.
-- The caller must not have changed the data. This has to be documented, as it works today.
+- The caller must not have changed the data, which is documented in `hashdb.h`.
 
 ### Corrupt data
 

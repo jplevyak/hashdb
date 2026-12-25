@@ -429,27 +429,7 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
   if ((int)d->slice_ >= hdb->slice_.size()) return -1;
   Slice *s = hdb->slice_[d->slice_].get();
   if ((int)d->gen_ >= s->gen_.size()) return -1;
-  if (!callback) {
-    Gen *g = s->gen_[d->gen_].get();
-    Reservation r;
-    Index dindex(d->offset_, 0, d->size_, 1, d->phase_);
-    Index iindex(d->offset_, 0, d->size_, 0, d->phase_);
-    std::vector<uint64_t> keys(d->nkeys_);
-    for (uint32_t j = 0; j < d->nkeys_; j++) keys[j] = d->chain_[j].key_;
-    {
-      std::lock_guard<std::mutex> lock(g->mutex_);
-      if (g->reserve_remove(keys.data(), d->nkeys_, &dindex, &r)) return -1;
-      for (uint64_t key : keys) {
-        SectorWriter w(g, g->key_to_sector(key));
-        if (!g->delete_lookaside(key, &iindex)) g->insert_lookaside(key, &dindex, nullptr);
-      }
-      g->insert_log(keys.data(), d->nkeys_, &dindex);
-    }
-    g->complete(r);
-    if (mode == SyncMode::Async) return 0;
-    std::lock_guard<std::mutex> lock(g->mutex_);
-    return g->sync_upto(r.serial, mode == SyncMode::Sync ? hdb->sync_wait_msec_ : 0);
-  }
+  if (!callback) return s->gen_[d->gen_]->remove(d, mode);
   int nn = 1;
   // int size = sizeof(Writer) * nn;
   Writer *awriter = new Writer[nn];

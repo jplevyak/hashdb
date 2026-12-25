@@ -96,6 +96,10 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 
 Writes which were lost may have partly overwritten older data. After an unclean shutdown (`unverified` in the header) reads verify the hash until that data has been replaced.
 
+## Moving a Record
+
+`Gen::relocate()` writes a record again so that it is not overwritten. Only tests use this so far, see `RETENTION.md`. The copy has `moved_` set, and `next_` is the old position for each key, so on committing it the entry in the index is changed from the one to the other. Until the copy is complete lookups find the old record. `remove()` of data which was read before the move looks for the copy.
+
 ## Performance Analysis
 
 ### Read Performance
