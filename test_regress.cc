@@ -90,6 +90,7 @@ static std::vector<UnsyncedWrite> unsynced;
 static std::mutex unsynced_mutex;
 static int writes_left = -1;  // < 0 for never
 static int lose = 0;          // of each 2 sectors
+static off_t lose_from = 0;   // only from this offset
 static bool real_sync = true;  // not needed if the power loss is emulated
 
 static void before_write(int fd, size_t count, off_t offset) {
@@ -100,9 +101,10 @@ static void before_write(int fd, size_t count, off_t offset) {
     char *b = (char *)new_aligned(SAFE_BLOCK_SIZE);
     for (auto w = unsynced.rbegin(); w != unsynced.rend(); ++w)
       for (size_t i = 0; i < w->old.size(); i += SAFE_BLOCK_SIZE) {
-        if ((int)(rng() % 2) >= lose) continue;
-        memcpy(b, &w->old[i], SAFE_BLOCK_SIZE);
-        if (syscall(SYS_pwrite64, w->fd, b, SAFE_BLOCK_SIZE, w->offset + i) != SAFE_BLOCK_SIZE) _exit(1);
+        if ((int)(rng() % 2) >= lose || w->offset < lose_from) continue;
+        size_t n = std::min<size_t>(SAFE_BLOCK_SIZE, w->old.size() - i);
+        memcpy(b, &w->old[i], n);
+        if (syscall(SYS_pwrite64, w->fd, b, n, w->offset + i) != (ssize_t)n) _exit(1);
       }
     _exit(0);
   }
@@ -1055,6 +1057,51 @@ static void reinitialize_crash() {
     }
   lose = 0;
   CHECK(kept > 3 && cleared > 3);
+}
+
+// With chain_collisions_ the entry for a new value replaces the one for the last.  If the power fails after the index was
+// written, but before the new data is durable, then the old value must still be found.
+static void index_before_data() {
+  real_sync = false;
+  int crashed = 0, old = 0;
+  auto open_chained = [] {
+    auto db = HashDB::create();
+    db->chain_collisions_ = true;
+    db->init_data_per_index_ = 512;
+    CHECK(!db->slice(".", 64 << 20) && !db->open());
+    CHECK(((HDB *)db.get())->slice_[0]->gen_[0]->index_parts_ > 1);  // so that there is no sync right after the first
+    return db;
+  };
+  for (int writes = 0; writes < 24; writes++) {
+    auto db = open_chained();
+    CHECK(!db->reinitialize() && !put(db.get(), 1, "old", Mode::Flush));
+    off_t data_offset = ((HDB *)db.get())->slice_[0]->gen_[0]->data_offset_;
+    CHECK(!db->close());
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+      alarm(TIMEOUT);
+      auto db = open_chained();
+      lose = 2;  // all of the data, and none of the index
+      lose_from = data_offset;
+      writes_left = writes;
+      for (int i = 0; i < 600; i++)  // less than a pass
+        CHECK(!put(db.get(), i % 40 ? 1000 + i : 1, i % 40 ? std::string(60000, 'f') : "new"));
+      _exit(3);
+    }
+    int status = -1;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3);
+    crashed += !WEXITSTATUS(status);
+    db = open_chained();
+    std::string v;
+    CHECK(!get(db.get(), 1, &v));
+    printf("after %d writes: %s\n", writes, v.c_str());
+    CHECK(v == "old" || v == "new");
+    old += v == "old";
+    CHECK(!db->close());
+  }
+  CHECK(crashed > 12 && old);
 }
 
 static void reinitialize_concurrently() {
@@ -2243,7 +2290,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(clean_overflow), T(recover_full_sector),
     T(changing_lookaside), T(changing_buffer),
     T(changing_sector),    T(concurrent_writers), T(write_while_copying), T(serializer_throws),
-    T(chain_while_copying), T(chain_after_throw), T(reinitialize_crash),
+    T(chain_while_copying), T(chain_after_throw), T(reinitialize_crash), T(index_before_data),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
 #undef T
 };

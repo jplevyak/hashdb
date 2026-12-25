@@ -1,6 +1,6 @@
 # Keeping data: database and cache modes
 
-Status: a proposal, none of this is done.
+Status: step 1 is done, the rest is a proposal.
 
 ## Summary
 
@@ -15,7 +15,7 @@ Both need the same thing, which is to move a record safely. The proposal is to b
 
 | Step | What | Size |
 |---|---|---|
-| 1 | Sync the data before the index which refers to it. Fixes a bug which exists today. | Small |
+| 1 | **Done:** sync the data before the index which refers to it. This fixed a bug. | Small |
 | 2 | `relocate()`, and `remove()` of a record which has moved | Medium |
 | 3 | `replace()`, to write a key without keeping the old value | Small, after step 2 |
 | 4 | Cache mode | Small, after step 2 |
@@ -32,13 +32,13 @@ The mode is a property of the data, not of the program which opens it. Opening a
 
 ## Step 1: sync the data before the index
 
-`write_index_part()` writes a part of the index in place, without first syncing the data for the entries in it. After a power loss the index on disk can have an entry for data which never reached the disk.
+`write_index_part()` writes a part of the index in place, and did so without first syncing the data for the entries in it. After a power loss the index on disk can have an entry for data which never reached the disk.
 
 For an ordinary write this does no harm: the new value was not durable, and recovery drops the entry. But if the same change also removed the entry for an older value, then that is lost too, even if it was durable. A move does exactly this, and so does `replace()`.
 
-**This happens today with `chain_collisions_`**, where a new value replaces the entry for the last one. In a test which wrote a value with `Flush`, wrote others for the same key without, and then lost power losing everything which was not synced, the key had no value after 2 or 3 of 38 power losses. Without `chain_collisions_` this was 0 of 38. With a `datasync()` before each part of the index is written it was 0 of 38 for both.
+**This happened with `chain_collisions_`**, where a new value replaces the entry for the last one. In a test which wrote a value with `Flush`, wrote others for the same key without, and then lost power, the key had no value after 2 or 3 of 38 power losses. Without `chain_collisions_` this was 0 of 38.
 
-The fix should only sync when needed: if an entry was replaced since the last sync. Ordinary writes then cost the same as now.
+Now the data is synced first, but only if an entry was replaced since the last sync (`replaced_serial_`). Ordinary writes cost the same as before. Recovery also syncs what it found, as after a crash of only the process that may not be durable. See `index_before_data` in `test_regress.cc`.
 
 ## Step 2: moving a record
 

@@ -84,7 +84,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 *   **Log**: the index entries for data after the position in the header. There are two, selected by `index_serial`, as the entries for a cycle are needed till the header has been advanced past it.
 
 ### Ordering
-1.  The index parts and data are synced before the header is written, and the header is synced before the log or data from before it is overwritten.
+1.  The index parts and data are synced before the header is written, and the header is synced before the log or data from before it is overwritten. If an entry for an older value was replaced then the data is also synced before the index parts, as otherwise both values could be lost.
 2.  A log record is only written once the data for all of its entries has been synced.
 3.  There are several cycles in each pass over the data area, and a write waits if it would overwrite data from after the position in the header on disk.
 4.  `Flush` and `Sync` return after `fdatasync`. Concurrent callers share a write and a sync. If any write or sync fails no more are accepted until the database is reopened.

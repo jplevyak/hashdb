@@ -459,6 +459,8 @@ static void hash_log(LogHeader *h, uint8_t *hash) {
 int Gen::recovery() {
   init_committed();
   if (recover_log() || recover_data()) return -1;
+  // It was read, but if only the process crashed then it may not be durable.  See write_index_part().
+  if (datasync()) return -1;
   header_->write_position_ = committed_write_position_;
   header_->write_serial_ = committed_write_serial_;
   header_->phase_ = committed_phase_;
@@ -717,12 +719,18 @@ void Gen::write_index_part(int p) {
   int l = INDEX_BYTES_PER_PART;
   if (p >= index_parts_ - 1) l = index_size_ - o;
   memcpy(sync_buffer_, b, l);
-  unmark_part(p);   // before releasing the lock, so that changes made during the write are kept
+  unmark_part(p);  // before releasing the lock, so that changes made during the write are kept
+  // If the entry for a new value replaced that for an older one, then without the new data both would be lost.
+  // Otherwise the index may be written before the data, as recovery drops the entries for what was lost.
+  bool sync = replaced_serial_ > synced_serial_;
+  uint64_t serial = committed_write_serial_;
   mutex_.unlock();  // release lock around write
-  bool ok = pwrite(slice_->fd_, sync_buffer_, l, index_offset_ + o) == (ssize_t)l;
+  bool synced = !sync || !datasync();
+  bool ok = synced && pwrite(slice_->fd_, sync_buffer_, l, index_offset_ + o) == (ssize_t)l;
   mutex_.lock();
+  if (sync && synced && synced_serial_ < serial) synced_serial_ = serial;
   if (!ok) {
-    hdb()->err("unable to save index part %d for gen %d '%s'", p, igen_, slice_->pathname_);
+    if (synced) hdb()->err("unable to save index part %d for gen %d '%s'", p, igen_, slice_->pathname_);
     index_dirty_marks_[p] = 1;
     io_error_ = true;
   }
@@ -1248,9 +1256,11 @@ void Gen::commit_data(Data *d, int recovery) {
       Index index(d->offset_, KEY2TAG(d->chain_[i].key_), d->size_, 0, d->phase_);
       if (recovery || delete_lookaside(d->chain_[i].key_, &index)) {
         if (d->chain_[i].next_.size_)  // !empty
-          if (verify_offset(this, &d->chain_[i].next_) >= 0)
+          if (verify_offset(this, &d->chain_[i].next_) >= 0) {
             delete_key(d->chain_[i].key_, d->chain_[i].next_.phase_, d->chain_[i].next_.size_,
                        d->chain_[i].next_.offset_);
+            replaced_serial_ = d->write_serial_ + 1;
+          }
         if (find_key(d->chain_[i].key_, d->phase_, d->size_, d->offset_) < 0)
           insert_key(d->chain_[i].key_, d->phase_, d->size_, d->offset_);
       }

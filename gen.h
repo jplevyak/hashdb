@@ -160,6 +160,7 @@ class Gen {
   //   submitted_: given to the I/O pool to write, committed_: written and indexed, synced_: made durable.
   uint64_t submitted_serial_{0};
   uint64_t synced_serial_{0};
+  uint64_t replaced_serial_{0};  // after the last record which replaced the entry for an older value, see write_index_part()
   int fsyncing_{0};     // a sync_upto() is in progress
   int log_writing_{0};  // a log write is in progress
   uint64_t write_sequence_{0};
