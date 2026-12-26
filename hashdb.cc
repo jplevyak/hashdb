@@ -43,6 +43,9 @@ HDB::HDB() {}
 
 HDB::~HDB() { close(); }
 
+// Can be replaced for testing.
+extern "C" __attribute__((weak)) void hdb_report_error(const char *format, va_list va) { vprintf(format, va); }
+
 int HDB::err(cchar *format, ...) {
   va_list va;
   std::vector<char> s(strlen(format) + 100);
@@ -50,7 +53,8 @@ int HDB::err(cchar *format, ...) {
   strcat(s.data(), format);
   strcat(s.data(), "\n");
   va_start(va, format);
-  vprintf(s.data(), va);
+  hdb_report_error(s.data(), va);
+  va_end(va);
   return 1;
 }
 
@@ -708,6 +712,15 @@ void HDB::crash() {
   }
   if (hdb->batch_reader_) hdb->batch_reader_->stop();
   hdb->stop_evacuating();
+  // Wait for the writes in progress, as another file could get the same descriptor.
+  for (Gen *g : all_gens(hdb)) {
+    std::unique_lock<std::mutex> lock(g->mutex_);
+    g->write_condition_.wait(lock, [g] {
+      bool busy = g->log_writing_;
+      for (auto &b : g->wbuf_) busy = busy || b.writing_;
+      return !busy;
+    });
+  }
   // Explicitly do NOT close slices or sync
   // But we might want to close file descriptors to avoid resource leaks in test runner
   hdb->mutex_.lock();

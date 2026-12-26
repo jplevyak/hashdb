@@ -155,7 +155,12 @@ extern "C" int hdb_io_uring_enter(int fd, unsigned to_submit, unsigned min_compl
   };
   sleep();
   int r = syscall(SYS_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0);
+  const int error = errno;
   sleep();
+  // Never returns after the power has failed, as the reads may be of what power_loss() has put back.  Those which complete
+  // later can still be seen, so what uses the results also takes the lock: see hdb_report_error() and read_many().
+  std::lock_guard<std::mutex> lock(disk_mutex);
+  errno = error;
   return r;
 }
 
@@ -239,6 +244,18 @@ static const Config configs[] = {
 static HashDB::Retention retention;
 static bool is_database() { return retention == HashDB::Retention::Database; }
 
+// There must not be any errors, even if what is read is then correct.
+static std::atomic<Gen *> current;
+
+extern "C" void hdb_report_error(const char *format, va_list va) {
+  std::lock_guard<std::mutex> lock(disk_mutex);  // never returns after the power has failed
+  vfprintf(stderr, format, va);
+  if (Gen *g = current)
+    fprintf(stderr, "retention %d data size %lu submitted %lu committed %lu evacuated %lu\n", (int)retention, g->data_size_,
+            g->submitted_.load(), g->committed_.load(), g->evacuated_.load());
+  _exit(1);
+}
+
 static std::unique_ptr<HashDB> open_db(const Config &c) {
   auto db = HashDB::create();
   db->retention_ = retention;
@@ -250,6 +267,7 @@ static std::unique_ptr<HashDB> open_db(const Config &c) {
   db->sync_wait_msec_ = 5;
   CHECK(!db->slice(".", c.size), "slice");
   CHECK(!db->open(), "open");
+  current = ((HDB *)db.get())->slice_[0]->gen_[0].get();
   if (sector > ATOMIC_WRITE_SIZE) shared->total += sector;  // starts with an entire one
   return db;
 }
