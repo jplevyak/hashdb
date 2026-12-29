@@ -71,6 +71,12 @@ int HDB::warn(cchar *format, ...) {
 
 void HDB::free_slices() { slice_.clear(); }
 
+void HDB::reset_options() {
+  if (option_read_only_) read_only_ = false;
+  if (option_check_hash_) check_hash_ = false;
+  option_read_only_ = option_check_hash_ = false;
+}
+
 struct SafeLatch {
   std::mutex m;
   std::condition_variable cv;
@@ -192,8 +198,11 @@ int HDB::convert_to_database() {
 
 int HashDB::open(int options) {
   HDB *hdb = ((HDB *)this);
-  hdb->read_only_ = (options & HDB_READ_ONLY) ? true : false;
-  hdb->check_hash_ = (options & HDB_CHECK_HASH) ? true : false;
+  hdb->reset_options();  // if the last open() failed
+  hdb->option_read_only_ = (options & HDB_READ_ONLY) && !read_only_;
+  hdb->option_check_hash_ = (options & HDB_CHECK_HASH) && !check_hash_;
+  read_only_ = read_only_ || hdb->option_read_only_;
+  check_hash_ = check_hash_ || hdb->option_check_hash_;
   assert(hdb->reinit_on_open_error_ == false);
   assert(hdb->separate_db_per_slice_ == true);
   assert(hdb->replication_factor_ == 0);
@@ -695,6 +704,7 @@ int HashDB::close() {
     s->fd_ = -1;
   }
   hdb->free_slices();
+  hdb->reset_options();
   hdb->mutex_.unlock();
   return res;
 }

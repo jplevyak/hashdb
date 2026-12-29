@@ -204,6 +204,7 @@ class Gen {
   uint64_t synced_serial_{0};
   uint64_t replaced_serial_{0};  // after the last record which replaced the entry for an older value, see write_index_part()
   int fsyncing_{0};     // a sync_upto() is in progress
+  uint64_t dropped_{0};  // entries dropped to make space for others, see drop_oldest()
   int log_writing_{0};  // a log write is in progress
   uint64_t write_sequence_{0};
   // The write position as a number which only increases: pass * data_size_ + position, where the phase is pass & 1.
@@ -430,7 +431,10 @@ class Gen {
   void insert_log(uint64_t *key, int nkeys, Index *i);
   int key_to_bucket(uint64_t key) { return ((uint32_t)key) % buckets_; }
   int sector_has_space(int s);
-  int check_index_space(uint64_t *key, int nkeys);
+  int check_index_space(uint64_t *key, int nkeys, uint64_t log_bytes = 0, std::span<const Index> keep = {});
+  uint64_t log_space_to_drop(uint64_t log_bytes, int nkeys);
+  bool drop_oldest(int s, int b, std::span<const Index> keep = {});
+  void drop_values(uint64_t key, const Data *d);
   void insert_lookaside(uint64_t key, Index *i, const Data *d);
   int delete_lookaside(uint64_t key, Index *i);
   void clean_sector(int s);

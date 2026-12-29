@@ -34,7 +34,7 @@ class HashDB {
   // This is stored when a database is created.  Stored uses that, or Fifo for a new one.
   enum class Retention { Stored, Fifo, Cache, Database };
 
-  // From write() and replace() for Retention::Database.  Other errors are -1.  remove() is still possible.
+  // From write() and replace(), nearly always for Retention::Database.  Other errors are -1.  remove() is still possible.
   static const int ERROR_FULL = -2;        // the values in use have reached fill_limit_
   static const int ERROR_INDEX_FULL = -3;  // there is no space in the index for a key, see init_data_per_index_
 
@@ -87,7 +87,7 @@ class HashDB {
   // When a callback is provided, "data" and "keys" must be valid
   //   till the callback is called.  Without a callback they are copied before returning.
   // Returns 0 on success, -1 on an error: the value is too large (> write_buffer_size_ with
-  //   overhead), the index has no space for a key, a write to disk has failed, or read only.
+  //   overhead), a write to disk has failed, or read only.  Also ERROR_FULL or ERROR_INDEX_FULL.
   // Async writes return before the data is on disk.  If writing it then fails, those
   //   values are lost and all later writes, removes and close() return an error.  Reopen to recover.
   int write(uint64_t *key, int nkeys, uint64_t value_len, SerializeFn serializer, WriteCallback callback = nullptr,
@@ -131,6 +131,9 @@ class HashDB {
   int free_chunk(void *);  // Free a chunk returned by read().
 
   // Config variables           defaults
+  // Bytes of storage for each entry in the index, for a new database.  Keys are not spread evenly over the index, so use
+  // about 1/3 of the average size of a value.  Otherwise some parts of it fill up early, and a write which needs one of
+  // these drops an old value, or returns ERROR_INDEX_FULL for Retention::Database.
   int init_data_per_index_ = 16384;
   bool reinit_on_open_error_ = false;
   uint64_t write_buffer_size_ = 1024 * 1024;  // 1MB
@@ -154,7 +157,7 @@ class HashDB {
   // 1 / (1 - u) bytes are written for each byte of new values.
   double fill_limit_ = 0.8;
   bool check_hash_ = false;       // Verify blake3 hash on read from disk
-  bool read_only_ = false;        // Read only mode
+  bool read_only_ = false;        // Do not write to the disk.  These two can also be set by the options for open()
   int io_uring_threads_ = 4;      // for reads of many keys, 0 to use the thread pool
   std::unique_ptr<ThreadPool> thread_pool_;
 

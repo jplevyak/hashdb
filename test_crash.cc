@@ -1,6 +1,6 @@
 // Simulated power loss.  Writes to disk are intercepted, and at a random one the power fails: a random selection of
 // the sectors written since the last sync are reverted.  Then the database is opened and must have
-//   - every write which was durable (unless since overwritten), and no remove which was durable undone
+//   - every write which was durable (unless since overwritten, or dropped from a full sector of the index), and no remove which was durable undone
 //   - every value which was moved, exactly once
 //   - for a key which is replaced one value, not older than the last which was durable
 //   - only values which were written, at most once, and none which were already found to be lost
@@ -179,7 +179,7 @@ struct Shared {
   std::atomic<int> nkeys;
   int first;  // number of keys at the start of the round
   std::atomic<uint64_t> total;  // bytes written to the database
-  long crashes, checked;
+  long crashes, checked, dropped;
   uint32_t length[MAX];
   uint64_t position[MAX];
   uint8_t state[MAX];
@@ -536,6 +536,19 @@ static void workload(const Config &c, uint64_t seed) {
   _exit(3);  // no power loss
 }
 
+// Other than for a database, the oldest entries are dropped if there is no space for another in a sector of the index.
+// Then the bucket and the overflow list were full, all of these newer.  They may have been removed since, and a few may not
+// be counted: those which were being replaced, or of which a move was not completed.
+static bool may_be_dropped(Gen *g, uint64_t key, uint64_t position) {
+  if (is_database()) return false;
+  const int sector = g->key_to_sector(key), n = std::min<int>(shared->nkeys, Shared::MAX);
+  int newer = 0;
+  for (int k = 0; k < n; k++) newer += shared->position[k] > position && g->key_to_sector(key_of(k)) == sector;
+  for (int i = 0; i < Shared::REPLACED; i++) newer += g->key_to_sector(replaced_key(i)) == sector;
+  shared->dropped++;
+  return newer >= ELEMENTS_PER_BUCKET + FREELIST_SIZE - 6;
+}
+
 static void verify(const Config &c, bool clean) {
   auto db = open_db(c);
   Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
@@ -575,7 +588,8 @@ static void verify(const Config &c, bool clean) {
       db->free_chunk(hits[0].data);
       shared->checked++;
     } else {
-      CHECK(s != DURABLE || shared->total - shared->position[k] > keep, "key %d of %d lost, %lu bytes ago", k,
+      CHECK(s != DURABLE || shared->total - shared->position[k] > keep ||
+                may_be_dropped(g, key_of(k), shared->position[k]), "key %d of %d lost, %lu bytes ago", k,
             (int)shared->nkeys, shared->total - shared->position[k]);
       s = GONE;
     }
@@ -591,7 +605,7 @@ static void verify(const Config &c, bool clean) {
       db->free_chunk(hits[0].data);
       shared->checked++;
     } else {
-      CHECK(!r.durable || shared->total - r.position > keep, "replaced key %d lost, version %u", i, +r.durable);
+      CHECK(!r.durable || shared->total - r.position > keep || may_be_dropped(g, replaced_key(i), r.position), "replaced key %d lost, version %u", i, +r.durable);
     }
     r.durable = v;
     r.least = r.last = v ? v : r.started + 1;  // one which was lost must not be found later
@@ -640,8 +654,8 @@ static int run_database(int config, uint64_t seed, double seconds, uint64_t sect
     }
     rounds++;
   }
-  printf("PASS: seed %lu%s: %d rounds, %ld power losses, %d keys, %ld values checked\n", seed, is_database() ? " database" : retention == HashDB::Retention::Cache ? " cache" : "", rounds, shared->crashes,
-         (int)shared->nkeys, shared->checked);
+  printf("PASS: seed %lu%s: %d rounds, %ld power losses, %d keys, %ld values checked, %ld dropped\n", seed, is_database() ? " database" : retention == HashDB::Retention::Cache ? " cache" : "", rounds, shared->crashes,
+         (int)shared->nkeys, shared->checked, shared->dropped);
   return 0;
 }
 

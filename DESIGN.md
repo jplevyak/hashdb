@@ -29,6 +29,7 @@ HashDB is a high-performance, persistent key-value store optimized for concurren
 *   **Data Layout in [Gen](gen.h#139-140)**:
     1.  **Header**: At the start of the file.
     2.  **Index Area**: A hash table region mapping keys to Data offsets. Organized into *Sectors*, *Buckets*, and *Overflow Areas*.
+        *   A sector has 6 buckets of 8 entries, and 16 overflow entries which these share. If there is no space for a key then `drop_oldest()` drops the oldest entry which makes some, other than for a database, for which the write fails. The log has this as a remove. If that part of the log was lost then recovery drops entries in the same way, and `drop_values()` removes any older value for a key which was replaced after that.
     3.  **Log/Data Area**: Append-only log containing [LogHeaderFooter](hashdb_internal.h#185-196), [LogEntry](hashdb_internal.h#197-204) (metadata), and [Data](hashdb_internal.h#210-226) (payload).
 
 *   **Data Chunk**:

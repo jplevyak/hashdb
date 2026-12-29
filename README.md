@@ -131,11 +131,11 @@ Pass these to `open()`, combined with `|`:
 - `HDB_CHECK_HASH`: check the hash of every value read from disk. Without it, hashes are only checked after a crash.
 - `HDB_READ_ONLY`: do not write to the disk. `write()`, `remove()` and `reinitialize()` return an error.
 
-Set these on the `HashDB` before calling `open()`:
+These can also be set as `check_hash_` and `read_only_`. Set these on the `HashDB` before calling `open()`:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `init_data_per_index_` | 16384 | Bytes of storage for each index entry, used when a database is created. **Lower it if your values average less than 16KB**, or writes will fail once the index is full. Each value uses at least 512 bytes. The index is kept in memory, at 8 bytes for each entry, and is limited to 2GB: a slice of about 128GB at 512, or 1TB at 4096. |
+| `init_data_per_index_` | 16384 | Bytes of storage for each index entry, used when a database is created. **Set it to about 1/3 of the average size of your values**, so the default suits values of 48KB. Keys are not spread evenly, so with less room parts of the index fill up early. Then a write drops the oldest value in that part, or with `Database` returns `ERROR_INDEX_FULL`. Each value uses at least 512 bytes. The index is kept in memory, at 8 bytes for each entry, and is limited to 2GB: a slice of about 128GB at 512, or a little over 1TB at 5461, which is for 16KB values. |
 | `write_buffer_size_` | 1MB | Also limits the size of a value, including a small header |
 | `log_interval_` | 256MB | About the most data to read again after a crash, at most 1/8 of the size. With less, recovery is faster and the disk is synced more often. |
 | `sync_wait_msec_` | 50 | The longest `Sync` waits to share a disk write |

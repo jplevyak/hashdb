@@ -238,24 +238,81 @@ static void random_keys() {
   for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
 }
 
-// Keys which did not fit in the index were dropped although the write succeeded.
+// Is there no space in the index for another entry for the key?  Drops nothing.
+static bool no_space(Gen *g, uint64_t key) {
+  std::lock_guard<std::mutex> lock(g->mutex_);
+  return g->check_index_space(&key, 1);
+}
+
+// Keys which did not fit in the index were dropped although the write succeeded, and later the write failed.  Now the
+// oldest are dropped, other than by a database.
 static void index_full() {
-  std::mt19937_64 rng(2);
-  std::vector<uint64_t> keys;
-  auto db = open_db();
-  int failed = 0;
-  for (int i = 0; i < 20000; i++) {
-    uint64_t k = rng();
-    if (put(db.get(), k, std::to_string(k)))
-      failed++;
-    else
-      keys.push_back(k);
+  for (auto retention : {HashDB::Retention::Fifo, HashDB::Retention::Cache, HashDB::Retention::Database}) {
+    const bool database = retention == HashDB::Retention::Database;
+    auto open = [&] {
+      auto db = HashDB::create();
+      db->retention_ = retention;
+      db->write_buffer_size_ = 128 << 10;
+      CHECK(!db->slice("full.data", 64 << 20) && !db->open());
+      return db;
+    };
+    std::mt19937_64 rng(2);
+    std::vector<uint64_t> keys;
+    auto db = open();
+    Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+    int failed = 0;
+    for (int i = 0; i < 20000; i++) {
+      uint64_t k = rng();
+      int r = put(db.get(), k, std::to_string(k));
+      CHECK(!r || (database && r == HashDB::ERROR_INDEX_FULL));
+      if (r)
+        failed++;
+      else
+        keys.push_back(k);
+    }
+    CHECK(database ? failed && !g->dropped_ : g->dropped_ > 10000 && g->dropped_ < 18000);
+    size_t found = 0;
+    std::vector<bool> kept(keys.size());
+    for (size_t i = 0; i < keys.size(); i++) found += kept[i] = !get(db.get(), keys[i]);
+    CHECK(found == keys.size() - g->dropped_ && found > 3000);
+    auto check = [&] {
+      for (size_t i = 0; i < keys.size(); i++)
+        CHECK(kept[i] ? has(db.get(), keys[i], std::to_string(keys[i])) : get(db.get(), keys[i]) == 1);
+      for (size_t i = keys.size() - 1000; i < keys.size(); i++) CHECK(kept[i]);  // the newest
+    };
+    check();
+    CHECK(!db->close());
+    db = open();
+    check();
+    CHECK(!db->close() && !unlink("full.data"));
   }
-  CHECK(failed && keys.size() > 3000);
-  for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
-  CHECK(!db->close());
-  db = open_db();
-  for (auto k : keys) CHECK(has(db.get(), k, std::to_string(k)));
+}
+
+// These were ignored, as open() set them from its options.
+static void options_as_fields() {
+  auto open = [](bool field, int options, std::unique_ptr<HashDB> db = HashDB::create()) {
+    if (field) db->read_only_ = db->check_hash_ = true;
+    CHECK(!db->slice("options.data", 64 << 20) && !db->open(options));
+    return db;
+  };
+  auto db = open(false, 0);
+  CHECK(!db->read_only_ && !db->check_hash_ && !put(db.get(), 1, "one") && !db->close());
+  auto size = [] {
+    struct stat st;
+    CHECK(!stat("options.data", &st));
+    return std::pair(st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+  };
+  const auto before = size();
+  usleep(20000);
+  db = open(true, 0);
+  CHECK(put(db.get(), 2, "two") == -1 && has(db.get(), 1, "one") && !db->close());
+  CHECK(db->read_only_ && db->check_hash_);
+  // An option is only for that open().
+  db = open(false, HashDB::HDB_READ_ONLY | HashDB::HDB_CHECK_HASH);
+  CHECK(db->read_only_ && db->check_hash_ && put(db.get(), 2, "two") == -1 && !db->close());
+  CHECK(!db->read_only_ && !db->check_hash_ && size() == before);
+  db = open(false, 0, std::move(db));
+  CHECK(!put(db.get(), 2, "two") && !db->close());
 }
 
 // The header size was computed with the wrong size for each key.
@@ -675,6 +732,126 @@ static void crash_after(F f) {
   }
   int status = -1;
   CHECK(waitpid(pid, &status, 0) == pid && !status);
+}
+
+// An entry which was dropped to make space for another must not be found again after a crash, as another value may have
+// replaced it since.  The log has it if that was written, and otherwise it is found when scanning the data.
+static void index_drop_crash() {
+  enum { SCAN, LOG, BOTH };
+  auto key = [](uint64_t i) { return (i + 1) << 48 | 5; };  // the same bucket
+  for (auto retention : {HashDB::Retention::Fifo, HashDB::Retention::Cache})
+    for (int how : {SCAN, LOG, BOTH})
+      for (int many : {0, 1}) {
+        auto open = [&] {
+          auto db = HashDB::create();
+          db->retention_ = retention;
+          db->write_buffer_size_ = 128 << 10;
+          CHECK(!db->slice("drop.data", 64 << 20) && !db->open());
+          return db;
+        };
+        auto set = [&](HashDB *db, uint64_t k, const std::string &v) {
+          uint64_t keys[] = {k, k << 1 | 1ull << 40};  // the other is in another bucket
+          return db->replace(keys, 1 + many, v.data(), v.size(), Mode::Flush);
+        };
+        const uint64_t FIRST = 24, MORE = 40;
+        {
+          auto db = open();  // so that the index on disk has the first values
+          for (uint64_t i = 0; i < FIRST; i++) CHECK(!set(db.get(), key(i), "old" + std::to_string(i)));
+          CHECK(!((HDB *)db.get())->slice_[0]->gen_[0]->dropped_ && !db->close());
+        }
+        crash_after([&] {
+          auto db = open();
+          Gen *g = ((HDB *)db.get())->slice_[0]->gen_[0].get();
+          auto write_log = [&] {
+            std::unique_lock<std::mutex> lock(g->mutex_);
+            g->commit_upto(g->header_->write_serial_);
+            g->write_log_buffer();
+            g->write_condition_.wait(lock, [&] { return !g->log_writing_; });
+          };
+          for (uint64_t i = 0; i < MORE; i++) CHECK(!set(db.get(), key(FIRST + i), "new" + std::to_string(FIRST + i)));
+          CHECK(g->dropped_ >= MORE && get(db.get(), key(3)) == 1);
+          if (how == BOTH) write_log();
+          CHECK(!set(db.get(), key(3), "again") && has(db.get(), key(3), "again"));
+          if (how == LOG) write_log();
+          CHECK(!put(db.get(), 1000, "", Mode::Flush));
+          _exit(0);
+        });
+        auto db = open();
+        // Neither lost nor found twice, see get().
+        CHECK(has(db.get(), key(3), "again") && !get(db.get(), 1000));
+        int found = 0;
+        for (uint64_t i = 0; i < FIRST + MORE; i++) {
+          if (i == 3) continue;
+          std::string v;
+          if (get(db.get(), key(i), &v)) continue;
+          found++;
+          CHECK(i > FIRST && v == "new" + std::to_string(i));
+        }
+        CHECK(found >= 20);
+        CHECK(!db->close() && !unlink("drop.data"));
+      }
+}
+
+// The entry of a value which is being replaced is used for the new one, so it must not be dropped before that.
+static void index_drop_replacing() {
+  auto key = [](uint64_t i) { return (i + 1) << 48 | 5; };
+  for (bool crash : {false, true}) {
+    const uint64_t N = 24;
+    auto open = [] {
+      auto db = HashDB::create();
+      db->retention_ = HashDB::Retention::Cache;
+      CHECK(!db->slice("drop.data", 64 << 20) && !db->open());
+      return db;
+    };
+    auto remove = [&](HashDB *db, uint64_t i) {
+      Hits hits;
+      CHECK(!db->read(key(i), hits) && hits.size() == 1 && !db->remove(hits[0].data));
+      db->free_chunk(hits[0].data);
+    };
+    {
+      auto db = open();
+      for (uint64_t i = 0; i < N; i++) CHECK(!put(db.get(), key(i), "old", Mode::Flush));
+      CHECK(!db->close());
+    }
+    auto change = [&](HashDB *db) {
+      Gen *g = ((HDB *)db)->slice_[0]->gen_[0].get();
+      // The oldest is being replaced, so the next is dropped.  The second time by the same record.
+      CHECK(no_space(g, key(N)) && !put(db, key(0), "new") && !put(db, key(N), "a", Mode::Flush));
+      CHECK(g->dropped_ == 1 && has(db, key(0), "new") && has(db, key(N), "a") && get(db, key(1)) == 1);
+      uint64_t keys[] = {key(N + 1), key(2)};
+      CHECK(!db->write(keys, 2, "b", 1, Mode::Flush) && g->dropped_ == 2);
+      CHECK(has(db, key(N + 1), "b") && has(db, key(2), "b") && get(db, key(3)) == 1);
+      // One is dropped as the space from a remove can not be used yet.  In recovery it can be, so the old value is still
+      // there when its key is written again, which must remove it.
+      remove(db, 10);
+      CHECK(!put(db, key(N + 2), "c", Mode::Flush) && g->dropped_ == 3 && get(db, key(4)) == 1);
+      remove(db, 11);
+      CHECK(!put(db, key(4), "again", Mode::Flush) && g->dropped_ == 3);
+      {
+        std::lock_guard<std::mutex> lock(g->mutex_);  // never by a database, also in recovery
+        SectorWriter w(g, 0);
+        g->header_->retention_ = RETENTION_DATABASE;
+        CHECK(!g->drop_oldest(0, 5));
+        g->header_->retention_ = RETENTION_CACHE;
+      }
+    };
+    auto db = open();
+    if (crash) {
+      CHECK(!db->close());
+      crash_after([&] {
+        auto db = open();
+        change(db.get());
+        _exit(0);
+      });
+      db = open();
+    } else
+      change(db.get());
+    CHECK(has(db.get(), key(0), "new") && has(db.get(), key(2), "b") && has(db.get(), key(4), "again"));
+    CHECK(has(db.get(), key(N), "a") && has(db.get(), key(N + 1), "b") && has(db.get(), key(N + 2), "c"));
+    CHECK(get(db.get(), key(10)) == 1 && get(db.get(), key(11)) == 1);
+    for (uint64_t i = 5; i < N; i++) CHECK(i == 10 || i == 11 || has(db.get(), key(i), "old"));
+    CHECK(!db->close() && !unlink("drop.data"));
+  }
 }
 
 // An entry which was moved from the overflow list, to replace one which was removed, was not itself checked.  So
@@ -2559,7 +2736,10 @@ static void move_in_full_sector() {
   auto db = open_db();
   Gen *g = first_gen(db.get());
   std::vector<uint64_t> keys;
-  for (uint64_t i = 1; !put(db.get(), i << 48 | 5, std::to_string(i)); i++) keys.push_back(i << 48 | 5);
+  for (uint64_t i = 1; !no_space(g, i << 48 | 5); i++) {
+    CHECK(!put(db.get(), i << 48 | 5, std::to_string(i)));
+    keys.push_back(i << 48 | 5);
+  }
   CHECK(keys.size() > 8 && !put(db.get(), 1000, "", Mode::Flush));
   uint64_t n = 0;
   auto check = [&] {
@@ -2568,7 +2748,7 @@ static void move_in_full_sector() {
   for (int i = 0; i < 6; i++) {
     for (uint64_t k : keys) CHECK(!move(g, k));
     check();
-    CHECK(put(db.get(), 100ull << 48 | 5, "") == -1);
+    CHECK(no_space(g, 100ull << 48 | 5));
     fill(db.get(), SIZE / 3, &n);
     CHECK(!put(db.get(), 1000 + i, "", Mode::Flush));
     check();
@@ -2819,10 +2999,13 @@ static void replace_errors() {
   for (uint64_t k : keys) CHECK(has(db.get(), k, "all"));
   // A full sector.
   std::vector<uint64_t> full;
-  for (uint64_t i = 1; !put(db.get(), i << 48 | 5, ""); i++) full.push_back(i << 48 | 5);
+  for (uint64_t i = 1; !no_space(first_gen(db.get()), i << 48 | 5); i++) {
+    CHECK(!put(db.get(), i << 48 | 5, ""));
+    full.push_back(i << 48 | 5);
+  }
   for (int i = 0; i < 40; i++) {
     for (uint64_t k : full) CHECK(!set(k, std::to_string(i)) && has(db.get(), k, std::to_string(i)));
-    CHECK(set(1000ull << 48 | 5, "") == -1);
+    CHECK(no_space(first_gen(db.get()), 1000ull << 48 | 5));
     if (i % 8 == 0) CHECK(!put(db.get(), 50, "", Mode::Flush));
   }
   CHECK(!db->close());
@@ -2846,17 +3029,18 @@ static void replace_in_full_sector() {
     db->free_chunk(hits[0].data);
   };
   uint64_t n = 0;
-  while (!put(db.get(), key(n), "old")) n++;
+  Gen *g = first_gen(db.get());
+  while (!no_space(g, key(n))) CHECK(!put(db.get(), key(n++), "old"));
   CHECK(n > 8);
   flush();
   // One which is new uses an entry, and one which replaces another does not.
   remove(0);
   flush();
-  CHECK(!set(1, "new") && !set(100, "a") && set(101, "b") == -1 && put(db.get(), key(101), "b") == -1);
+  CHECK(!set(1, "new") && !set(100, "a") && no_space(g, key(101)));
   flush();
   remove(100);
   flush();
-  CHECK(!set(2, "new") && !put(db.get(), key(0), "again") && put(db.get(), key(101), "b") == -1);
+  CHECK(!set(2, "new") && !put(db.get(), key(0), "again") && no_space(g, key(101)));
   flush();
   CHECK(has(db.get(), key(1), "new") && has(db.get(), key(2), "new") && has(db.get(), key(0), "again"));
   // Remove a record of which one of the keys was replaced, all in the buffer.
@@ -2867,11 +3051,12 @@ static void replace_in_full_sector() {
   Hits both;
   CHECK(!db->write(keys, 2, "both", 4) && !db->read(key(0), both) && !set(0, "new") && !db->remove(both[0].data));
   CHECK(has(db.get(), key(0), "new") && get(db.get(), key(1)) == 1);
-  CHECK(!put(db.get(), key(102), "c") && put(db.get(), key(103), "d") == -1);
+  CHECK(!put(db.get(), key(102), "c") && no_space(g, key(103)));
   db->free_chunk(both[0].data);
   flush();
   CHECK(has(db.get(), key(0), "new") && has(db.get(), key(102), "c"));
   for (uint64_t i = 3; i < n; i++) CHECK(has(db.get(), key(i), "old"));
+  CHECK(!g->dropped_);
 }
 
 static void replace_same_key() {
@@ -2935,6 +3120,7 @@ static void replace_while_copying() {
         removed = true;
       });
       usleep(20000);
+      while (!remove && !removed) usleep(1000);
       CHECK(removed == !remove && has(db.get(), key, "old"));
       g->complete_value(r, "new", 3);
       t.join();
@@ -3875,7 +4061,7 @@ static void next_while_writing() {
 
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
-    T(random_keys),       T(index_full),     T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
+    T(random_keys),       T(index_full), T(index_drop_crash), T(index_drop_replacing), T(options_as_fields),    T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
     T(open_close),        T(periodic_sync),  T(data_per_index), T(slice_size),  T(return_codes), T(default_size),
     T(close_saves_index), T(chained),        T(write_error),   T(header_read_error),
     T(wrap_after_open),   T(durable_remove),  T(crash_after_wrap), T(lost_stay_lost), T(many_sync_callbacks),

@@ -198,7 +198,7 @@ A record which is in use but can not be read, or has a bad hash, is not dropped.
 
 - **A limit** on what is in use, `fill_limit_`, by default 80%. Past this `write()` returns `ERROR_FULL`. `remove()` is still allowed, as is replacing a value with one which is not larger.
 - **A reserve** which only evacuation may use, as moving a range needs space before it frees any.
-- **The index** can also be full, for some of the keys. That does not go away by itself, so `init_data_per_index_` matters more than for a cache. The error is `ERROR_INDEX_FULL`.
+- **The index** can also be full, for some of the keys. That does not go away by itself, so `init_data_per_index_` matters more than for a cache, which drops the oldest of the values there instead. The error is `ERROR_INDEX_FULL`. With values of the size which the setting is for, the index is as full as the data, and a few writes in a thousand fail before `fill_limit_` is reached. At 1/3 of the average size there are practically none, even with 1TB.
 - **Slices.** If one is full then the others are tried, other than when replacing a value as that stays in the same slice.
 - **A minimum size.** With the default settings it is about 60MB for each slice. `open()` returns an error if it is too small.
 

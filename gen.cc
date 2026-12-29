@@ -1386,7 +1386,13 @@ void Gen::commit_data(Data *d, int recovery) {
   auto remove = [&](uint64_t key, const Index &i) {
     if (delete_key(key, i.phase_, i.size_, i.offset_) && database_ && !recovery) release_used(i);
   };
-  auto insert = [&](uint64_t key) { inserted += !insert_key(key, d->phase_, d->size_, d->offset_); };
+  auto insert = [&](uint64_t key) {
+    int r = insert_key(key, d->phase_, d->size_, d->offset_);
+    // Then one was dropped before the write, which is only in the log.
+    const int b = key_to_bucket(key);
+    if (r && recovery && drop_oldest(bucket_to_sector(b), b)) r = insert_key(key, d->phase_, d->size_, d->offset_);
+    inserted += !r;
+  };
   for (uint32_t i = 0; i < d->nkeys_; i++) {
     // Move it from the lookaside to the index at once, so that a reader does not miss it.
     SectorWriter w(this, key_to_sector(d->chain_[i].key_));
@@ -1419,6 +1425,7 @@ void Gen::commit_data(Data *d, int recovery) {
       replaced_serial_ = d->write_serial_ + 1;
     } else {
       Index index(d->offset_, KEY2TAG(d->chain_[i].key_), d->size_, 0, d->phase_);
+      if (recovery && d->replaces_) drop_values(d->chain_[i].key_, d);
       if (recovery || delete_lookaside(d->chain_[i].key_, &index)) {
         if (d->chain_[i].next_.size_)  // !empty
           if (verify_offset(this, &d->chain_[i].next_) >= 0) {
@@ -1662,15 +1669,79 @@ int Gen::sector_has_space(int s) {
   }
 }
 
-// Inserts into the index happen after write() returns, so check now that they will succeed.
-int Gen::check_index_space(uint64_t *key, int nkeys) {
-  int res = 0;
+// Space in the log for the entries which check_index_space() may drop, given what the write itself needs.
+uint64_t Gen::log_space_to_drop(uint64_t log_bytes, int nkeys) {
+  if (database_ || sizeof(LogHeader) + log_bytes + 1 >= log_buffer_size_) return 0;
+  return std::min<uint64_t>((uint64_t)nkeys * log_entry_size(1), log_buffer_size_ - sizeof(LogHeader) - log_bytes - 1);
+}
+
+// Unless nothing may be lost, drop the oldest of the entries which leave space for one in bucket b of the sector.  Not
+// those which are being removed or replaced, as a new one may be about to use the same entry, nor any in "keep".  This is
+// logged as a remove, since otherwise after a crash it could be found again along with a value which has replaced it. The
+// caller has the SectorWriter.
+bool Gen::drop_oldest(int s, int b, std::span<const Index> keep) {
+  if (header_->retention_ == RETENTION_DATABASE) return false;
+  int oldest = -1, bucket = 0;
+  uint64_t first = 0;
+  auto same = [](const Index &x, const Index &y) { return x.offset_ == y.offset_ && x.phase_ == y.phase_; };
+  auto check = [&](int e, int eb) {
+    const Index &i = *index(e);
+    uint64_t position;
+    if (!i.size_ || !find_position(i, committed_, data_size_, &position) || (oldest >= 0 && position >= first)) return;
+    if (std::any_of(keep.begin(), keep.end(), [&](const Index &k) { return k.size_ && same(k, i); })) return;
+    for (uint64_t n = sector_state_[s].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE; n; n = lookaside_[n].next) {
+      const Index l = std::bit_cast<Index>(lookaside_[n].index);
+      if (l.next_ && same(l, i)) return;
+    }
+    oldest = e, bucket = eb, first = position;
+  };
+  for (int eb = sector_to_bucket(s); eb < sector_to_bucket(s) + BUCKETS_PER_SECTOR; eb++) {
+    if (eb != b && !overflow_present(eb)) continue;  // would only leave space in that bucket
+    foreach_contiguous_element(this, e, eb, tmp) check(e, eb);
+    foreach_overflow_element(this, e, eb, tmp) check(e, eb);
+  }
+  if (oldest < 0) return false;
+  // The key is not known, but only these parts of it are used to find the entry.
+  Index i = *index(oldest);
+  uint64_t key = (uint64_t)i.tag_ << 48 | (uint32_t)bucket;
+  delete_key(key, i.phase_, i.size_, i.offset_);
+  dropped_++;
+  if (opened_) {
+    Index removed(i.offset_, 0, i.size_, 1, i.phase_);
+    insert_log(&key, 1, &removed);
+  }
+  return true;
+}
+
+// In recovery, of a record which replaces the others for the key but did not find any.  If there is one in the index then
+// it had been dropped, see drop_oldest(), and the log for that was lost.  Reads the key of any with the same tag, which
+// are few.
+void Gen::drop_values(uint64_t key, const Data *d) {
+  if (header_->retention_ == RETENTION_DATABASE) return;
+  const int b = key_to_bucket(key);
+  std::vector<Index> found;
+  auto check = [&](const Index &i) {
+    if (i.size_ && i.tag_ == KEY2TAG(key) && (i.offset_ != d->offset_ || i.phase_ != d->phase_)) found.push_back(i);
+  };
+  foreach_contiguous_element(this, e, b, tmp) check(*index(e));
+  foreach_overflow_element(this, e, b, tmp) check(*index(e));
+  for (const Index &i : found)
+    if (read_key(i, key) > 0) delete_key(key, i.phase_, i.size_, i.offset_);
+}
+
+// Inserts into the index happen after write() returns, so check now that they will succeed.  "log_bytes" is the space
+// there is in the log for entries which are dropped to make space for these.
+int Gen::check_index_space(uint64_t *key, int nkeys, uint64_t log_bytes, std::span<const Index> keep) {
+  int res = 0, drop = log_bytes / log_entry_size(1);
   for (int i = 0; i < nkeys; i++) pending_inserts_[key_to_bucket(key[i])]++;
   for (int i = 0; i < nkeys && !res; i++) {
     int s = bucket_to_sector(key_to_bucket(key[i]));
     if (sector_has_space(s)) continue;
     clean_unlocked_sector(s);  // reclaim entries for overwritten data
-    if (!sector_has_space(s)) res = -1;
+    while (!res && !sector_has_space(s)) {
+      SectorWriter w(this, s);
+      if (drop-- <= 0 || !drop_oldest(s, key_to_bucket(key[i]), keep)) res = -1;
+    }
   }
   for (int i = 0; i < nkeys; i++) {
     auto it = pending_inserts_.find(key_to_bucket(key[i]));
@@ -1760,11 +1831,12 @@ int Gen::reserve(uint64_t *key, int nkeys, uint64_t value_len, Reservation *r) {
   uint32_t size = length_to_size(std::max<uint64_t>(value_len, sizeof(Index)) + hsize);  // see cancel()
   // It must also be possible to move it, see reserve_move().
   int error;
-  WriteBuffer *b = get_buffer((database_ ? 2 : 1) * log_entry_size(nkeys), size_to_length(size), Use::Write, &error);
+  uint64_t log_bytes = (database_ ? 2 : 1) * log_entry_size(nkeys), drop_bytes = log_space_to_drop(log_bytes, nkeys);
+  WriteBuffer *b = get_buffer(log_bytes + drop_bytes, size_to_length(size), Use::Write, &error);
   debug_log_it(*key, 0, DEBUG_LOG_WRITE);
   if (!b) return error;
   if (io_error_) return -1;  // may have failed while waiting for the buffer
-  if (check_index_space(key, nkeys)) return database_ ? HashDB::ERROR_INDEX_FULL : -1;
+  if (check_index_space(key, nkeys, drop_bytes)) return HashDB::ERROR_INDEX_FULL;
   Data *d = add_record(this, b, key, nkeys, size);
   count_written(size_to_length(size));
   pending_used_ += size_to_length(size);
@@ -2462,7 +2534,8 @@ int Gen::reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vect
   }
   if (database_) log_bytes = std::max<uint64_t>(log_bytes, 2 * log_entry_size(nkeys));  // to move it
   int error;
-  WriteBuffer *b = get_buffer(log_bytes, size_to_length(size), Use::Write, &error, replaced);
+  const uint64_t drop_bytes = log_space_to_drop(log_bytes, nkeys);
+  WriteBuffer *b = get_buffer(log_bytes + drop_bytes, size_to_length(size), Use::Write, &error, replaced);
   if (!b || io_error_) return error;
   // The lock is not released from here on.
   std::vector<Index> old(nkeys, none);
@@ -2484,8 +2557,8 @@ int Gen::reserve_replace(uint64_t *key, int nkeys, uint64_t len, const std::vect
     if (!ok || changed) return 1;
     if (!same_entry[i]) need_entry.push_back(key[i]);
   }
-  if (need_entry.size() && check_index_space(need_entry.data(), need_entry.size()))
-    return database_ ? HashDB::ERROR_INDEX_FULL : -1;
+  if (need_entry.size() && check_index_space(need_entry.data(), need_entry.size(), drop_bytes, old))
+    return HashDB::ERROR_INDEX_FULL;
   Data *d = add_record(this, b, key, nkeys, size);
   count_written(size_to_length(size));
   pending_used_ += size_to_length(size);
