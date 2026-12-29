@@ -1095,7 +1095,7 @@ void Gen::write_buffer(int force_wrap) {
   w.end_total_ = total;
   // Before it is written, so that a read which gets any of the new data finds that this has passed it.
   submitted_ = total;
-  if (database_ && space() < evacuate_ahead_) evacuate_condition_.notify_all();
+  if ((database_ || keeping_) && space() < evacuate_ahead_) evacuate_condition_.notify_all();
   std::atomic_thread_fence(std::memory_order_seq_cst);
   w.committed_write_position_ = header_->write_position_;
   w.committed_write_serial_ = header_->write_serial_;
@@ -2076,6 +2076,7 @@ bool Gen::has_space(uint64_t log_bytes, uint64_t l) {
 // Bytes written other than by moves, so that more may be moved.  What can be saved up is limited, so that after a lot of
 // writes there are not a lot of moves at once.  Needs the lock.
 void Gen::count_written(uint64_t bytes) {
+  if (keeping_) keep_budget_ = std::min<int64_t>(keep_budget_ + (int64_t)(bytes * hdb()->keep_limit_), data_size_ / 4);
   if (refresh_age_ == std::numeric_limits<uint64_t>::max()) return;
   refresh_budget_ = std::min<int64_t>(refresh_budget_ + (int64_t)(bytes * hdb()->refresh_limit_), data_size_ / 4);
 }
@@ -2227,7 +2228,10 @@ uint64_t Gen::count_used() {
 }
 
 void Gen::start_evacuating() {
-  if (database_) evacuate_thread_ = std::thread(&Gen::evacuate_main, this);
+  if (database_)
+    evacuate_thread_ = std::thread(&Gen::evacuate_main, this);
+  else if (keeping_)
+    evacuate_thread_ = std::thread(&Gen::keep_main, this);
 }
 
 void Gen::stop_evacuating() {
@@ -2255,8 +2259,9 @@ void Gen::evacuate_main() {
   }
 }
 
-// Copy the records to the current position.  Without the lock.  Any which are not are found by evacuate_range().
-void Gen::move_listed(const std::vector<Listed> &batch) {
+// Read the records, and call the function with each which is valid.  Without the lock.
+template <typename F>
+void Gen::read_listed(const std::vector<Listed> &batch, F &&f) {
   const uint64_t pass = batch[0].position / data_size_ * data_size_;
   const uint64_t start = ROUND_DOWN(batch[0].position - pass, block_size());
   uint64_t end = 0;
@@ -2278,25 +2283,27 @@ void Gen::move_listed(const std::vector<Listed> &batch) {
     from.index = Index(d->offset_, 0, l.size, 0, (l.position / data_size_) & 1);
     from.buf = d;
     from.position = l.position;
-    Reservation r;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (reserve_move(from, &r, Use::Evacuate)) continue;
-    }
-    evacuated_bytes_ += size_to_length(r.data->size_);
-    complete_move(from, r);  // after which the buffer may be reused
+    f(from);
   }
 }
 
-// Move the records in use from the next part of the data, so that it can be overwritten.  Has the lock, but releases it.
-//
-// What is in use is found from the index, so it does not matter what else is in the data, for example after a crash.  No
-// more entries are added for that part, as it was written almost an entire pass ago.  Before it may be overwritten:
-//  - All of the copies are durable, as are any removes and values which replaced those which were there.  Otherwise after
-//    a crash the index could still have the old ones.
-//  - There are no entries for it in the index.  If there is one then it was not possible to read it.
-int Gen::evacuate_range() {
-  const uint64_t epoch = evacuate_epoch_, begin = evacuated_ - data_size_;
+// Copy the records to the current position.  Without the lock.  Any which are not are found by evacuate_range().
+void Gen::move_listed(const std::vector<Listed> &batch) {
+  read_listed(batch, [&](const DataRead &from) {
+    Reservation r;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (reserve_move(from, &r, Use::Evacuate)) return;
+    }
+    evacuated_bytes_ += size_to_length(r.data->size_);
+    complete_move(from, r);  // after which the buffer may be reused
+  });
+}
+
+// The next records in use from a position, and where the range with these ends.  Has the lock, but releases it.  Returns
+// false after a reinit().
+bool Gen::next_batch(uint64_t begin, std::vector<Listed> &batch, uint64_t *batch_end, size_t *batch_next) {
+  const uint64_t epoch = evacuate_epoch_;
   if (begin >= listed_end_ || begin + data_size_ / 8 < listed_end_) {  // or since reinit()
     const uint64_t pass_end = (begin / data_size_ + 1) * data_size_;
     const uint64_t end = std::min(begin + std::max(ROUND_TO(data_size_ / 16, SAFE_BLOCK_SIZE), evacuate_bytes_), pass_end);
@@ -2304,13 +2311,13 @@ int Gen::evacuate_range() {
     mutex_.unlock();
     list_records(begin, end, listed);
     mutex_.lock();
-    if (epoch != evacuate_epoch_) return 0;
+    if (epoch != evacuate_epoch_) return false;
     listed_ = std::move(listed);
     next_listed_ = 0;
     listed_end_ = end;
   }
   while (next_listed_ < listed_.size() && listed_[next_listed_].position < begin) next_listed_++;
-  std::vector<Listed> batch;
+  batch.clear();
   uint64_t end = listed_end_;
   size_t next = next_listed_;
   if (next < listed_.size()) {
@@ -2322,6 +2329,24 @@ int Gen::evacuate_range() {
       while (next < listed_.size() && listed_[next].position < end) batch.push_back(listed_[next++]);
     }
   }
+  *batch_end = end;
+  *batch_next = next;
+  return true;
+}
+
+// Move the records in use from the next part of the data, so that it can be overwritten.  Has the lock, but releases it.
+//
+// What is in use is found from the index, so it does not matter what else is in the data, for example after a crash.  No
+// more entries are added for that part, as it was written almost an entire pass ago.  Before it may be overwritten:
+//  - All of the copies are durable, as are any removes and values which replaced those which were there.  Otherwise after
+//    a crash the index could still have the old ones.
+//  - There are no entries for it in the index.  If there is one then it was not possible to read it.
+int Gen::evacuate_range() {
+  const uint64_t epoch = evacuate_epoch_, begin = evacuated_ - data_size_;
+  std::vector<Listed> batch;
+  uint64_t end;
+  size_t next;
+  if (!next_batch(begin, batch, &end, &next)) return 0;
   if (batch.size()) {
     mutex_.unlock();
     move_listed(batch);
@@ -2345,6 +2370,179 @@ int Gen::evacuate_range() {
   evacuated_ = end + data_size_;
   write_condition_.notify_all();
   return 0;
+}
+
+// --- HashDB::keep_
+
+// With the lock, or before it is in use.
+int Gen::init_keeping() {
+  const uint64_t w = hdb()->write_buffer_size_;
+  evacuate_bytes_ = std::clamp(ROUND_DOWN_SAFE_BLOCK_SIZE(data_size_ / 64), w, 4 * w);
+  reserve_ = 0;
+  // Writes do not wait, so this has to be far ahead: at 1GB/s even 100MB is only 0.1 seconds.  At least what reserve_move()
+  // needs, and the parts which are being moved and written.
+  evacuate_ahead_ = std::max(data_size_ / 8, 2 * WRITE_BUFFERS * w + 2 * evacuate_bytes_);
+  if (evacuate_ahead_ > data_size_ / 4) {
+    hdb()->err("too small to keep values, use a larger size or smaller write_buffer_size_, gen %d '%s'", igen_,
+               slice_->pathname_);
+    return -1;
+  }
+  evacuated_ = submitted_.load();
+  listed_.clear();
+  next_listed_ = 0;
+  listed_end_ = 0;
+  keep_budget_ = data_size_ / 4;
+  stop_evacuating_ = false;
+  keeping_ = true;
+  return 0;
+}
+
+void Gen::keep_main() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!stop_evacuating_) {
+    if (io_error_ || space() >= evacuate_ahead_)
+      evacuate_condition_.wait(lock);
+    else
+      keep_range();
+  }
+}
+
+// Move the records which are to be kept from the next part of the data.  Has the lock, but releases it.  Unlike
+// evacuate_range() this does not have to be sure that they were moved, and if it is too slow then it skips what was
+// overwritten.
+void Gen::keep_range() {
+  if (evacuated_ < submitted_) {
+    keep_skipped_ += submitted_ - evacuated_;
+    evacuated_ = submitted_.load();
+  }
+  const uint64_t epoch = evacuate_epoch_, begin = evacuated_ - data_size_;
+  std::vector<Listed> batch;
+  uint64_t end;
+  size_t next;
+  if (!next_batch(begin, batch, &end, &next)) return;
+  mutex_.unlock();
+  if (batch.size())
+    read_listed(batch, [&](const DataRead &from) {
+      const Data *d = (const Data *)from.buf;
+      if (!hdb()->keep_({(const uint8_t *)DATA_TO_PTR(d), d->length_})) return;
+      Reservation r;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (keep_budget_ <= 0) return;
+        if (reserve_move(from, &r)) {  // or it is not in use any more
+          if (submitted_ + 2 * WRITE_BUFFERS * hdb()->write_buffer_size_ > from.position + data_size_)
+            keep_skipped_ += size_to_length(d->size_);
+          return;
+        }
+        const uint64_t l = size_to_length(r.data->size_);
+        keep_budget_ -= l;
+        refresh_budget_ += l;  // which has its own limit
+        evacuated_bytes_ += l;
+      }
+      complete_move(from, r);
+    });
+  mutex_.lock();
+  if (epoch != evacuate_epoch_) return;
+  next_listed_ = next;
+  evacuated_ = end + data_size_;
+}
+
+// --- HashDB::scan()
+
+int Gen::start_scan(GenScan &scan) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // So that all there is now is in the index, and what was removed or replaced is not.
+  if (!hdb()->read_only_) commit_upto(header_->write_serial_);
+  scan.epoch = evacuate_epoch_;
+  scan.limit = committed_;
+  scan.begin = scan.position = submitted_ > data_size_ ? submitted_ - data_size_ : 0;
+  return 0;
+}
+
+// Is a record in the index for any of its keys, and has not been removed or replaced?  If a copy is not committed then this
+// is still true of the old one.  Needs the lock.
+bool Gen::is_current(const Data *d) {
+  for (uint32_t k = 0; k < d->nkeys_; k++) {
+    const uint64_t key = d->chain_[k].key_;
+    if (find_key(key, d->phase_, d->size_, d->offset_) < 0) continue;
+    bool gone = false;
+    for (uint64_t n = sector_state_[key_to_sector(key)].load(std::memory_order_relaxed) & SECTOR_LOOKASIDE; n;
+         n = lookaside_[n].next) {
+      const Index l = std::bit_cast<Index>(lookaside_[n].index);
+      const Data *by = (const Data *)lookaside_[n].data;
+      if (lookaside_[n].key == key && l.next_ && l.offset_ == d->offset_ && l.phase_ == d->phase_ && (!by || !by->moved_))
+        gone = true;
+    }
+    if (!gone) return true;
+  }
+  return false;
+}
+
+// Goes from the oldest record to the newest.  Records are moved meanwhile, always from in front of the write position to
+// it, so a copy must be returned unless the old one was.  For each part of the data it is known what committed_ was when it
+// was found what is in use there.  The index has the old one until the copy is committed, so if the copy is from after that
+// then the old one was returned.
+int Gen::scan_next(GenScan &scan, std::vector<HashDB::Extent> &values) {
+  const uint64_t batch_bytes = 4 * hdb()->write_buffer_size_;
+  auto add_part = [&](uint64_t end, uint64_t committed) {
+    if (scan.parts.size() && scan.parts.back().committed == committed)
+      scan.parts.back().end = end;
+    else
+      scan.parts.push_back({end, committed});
+    scan.position = end;
+  };
+  while (true) {
+    uint64_t committed;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (scan.epoch != evacuate_epoch_) return 1;
+      if (submitted_ > scan.position + data_size_)  // overwritten, so not returned
+        add_part(submitted_ - data_size_, std::numeric_limits<uint64_t>::max());
+      committed = committed_;
+    }
+    if (scan.position >= committed || scan.position >= scan.limit + data_size_) return 1;
+    if (scan.position >= scan.listed_end) {
+      const uint64_t pass_end = (scan.position / data_size_ + 1) * data_size_;
+      scan.listed_end = std::min({scan.position + ROUND_TO(data_size_ / 16, SAFE_BLOCK_SIZE), pass_end, committed});
+      list_records(scan.position, scan.listed_end, scan.listed);
+      scan.next_listed = 0;
+    }
+    size_t &next = scan.next_listed;
+    while (next < scan.listed.size() && scan.listed[next].position < scan.position) next++;
+    uint64_t end = scan.listed_end;
+    std::vector<Listed> batch;
+    if (next < scan.listed.size()) {
+      end = std::min(scan.listed[next].position + batch_bytes, scan.listed_end);
+      while (next < scan.listed.size() && scan.listed[next].position < end) batch.push_back(scan.listed[next++]);
+    }
+    std::vector<std::pair<Data *, uint64_t>> records;
+    if (batch.size())
+      read_listed(batch, [&](const DataRead &from) {
+        const uint64_t l = size_to_length(((Data *)from.buf)->size_);
+        Data *d = (Data *)new_aligned(l);
+        memcpy(d, from.buf, l);
+        records.push_back({d, from.position});
+      });
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool same = scan.epoch == evacuate_epoch_;
+    const size_t before = values.size();
+    for (auto &[d, position] : records) {
+      bool wanted = same && is_current(d) && (position < scan.limit || d->moved_);
+      uint64_t from;
+      if (wanted && d->moved_ && find_position(d->chain_[0].next_, position, data_size_, &from) && from >= scan.begin) {
+        auto part = std::upper_bound(scan.parts.begin(), scan.parts.end(), from,
+                                     [](uint64_t p, const GenScan::Part &x) { return p < x.end; });
+        if (part != scan.parts.end() && position >= part->committed) wanted = false;
+      }
+      if (wanted)
+        values.push_back({DATA_TO_PTR(d), (uint32_t)d->length_});
+      else
+        delete_aligned(d);
+    }
+    if (!same) return 1;
+    add_part(end, committed_);
+    if (values.size() > before) return 0;
+  }
 }
 
 // Until the new record is complete reads find the old one, so wait for any which there are now.

@@ -4059,6 +4059,190 @@ static void next_while_writing() {
   for (auto &t : threads) t.join();
 }
 
+// --- scan() and keep_
+
+using Scanned = std::map<uint64_t, std::vector<std::string>>;
+
+// Scan everything, and call a function between the parts.
+static Scanned scan_all(HashDB *db, std::function<void()> between = {}) {
+  Scanned found;
+  auto scan = db->start_scan();
+  CHECK(scan);
+  while (true) {
+    Hits values;
+    const int r = db->scan(*scan, values);
+    CHECK(r >= 0 && (r == 1) == values.empty());
+    for (auto &v : values) {
+      std::vector<uint64_t> keys;
+      CHECK(!db->get_keys(v.data, keys));
+      for (uint64_t k : keys) found[k].push_back(std::string((char *)v.data, v.len));
+      db->free_chunk(v.data);
+    }
+    if (r) break;
+    if (between) between();
+  }
+  Hits none;
+  CHECK(db->scan(*scan, none) == 1 && none.empty());
+  return found;
+}
+
+static void scan_finds_all() {
+  for (auto retention : {Retention::Fifo, Retention::Cache, Retention::Database}) {
+    ::unlink("cache.data");
+    auto open = [&] { return open_cache(retention, [](HashDB *db) { db->write_buffer_size_ = 128 << 10; }); };
+    auto db = open();
+    CHECK(!db->reinitialize() && scan_all(db.get()).empty());
+    Scanned expected;
+    std::mt19937_64 rng(2);
+    for (uint64_t k = 1; k < 1500; k++) {
+      std::string v(rng() % (k % 20 ? 5000 : 90000), 'a' + k % 26);
+      CHECK(!db->replace(k, v.data(), v.size()));
+      expected[k] = {v};
+    }
+    for (uint64_t k = 1; k < 1500; k += 7) {  // most are on disk, and the last still in the buffer
+      if (k % 2) {
+        Hits hits;
+        CHECK(!db->read(k, hits) && hits.size() == 1 && !db->remove(hits[0].data));
+        db->free_chunk(hits[0].data);
+        expected.erase(k);
+      } else {
+        std::string v = "replaced " + std::to_string(k);
+        CHECK(!db->replace(k, v.data(), v.size()));
+        expected[k] = {v};
+      }
+    }
+    uint64_t several[] = {5000, 5001, 5002};
+    CHECK(!db->write(several, 3, "several", 7));
+    for (uint64_t k : several) expected[k] = {"several"};
+    CHECK(scan_all(db.get()) == expected);
+    CHECK(!db->close());
+    db = open();
+    CHECK(scan_all(db.get()) == expected);
+    CHECK(!db->close());
+  }
+}
+
+static bool is_kept(std::span<const uint8_t> v) { return v.size() && v[0] == 'K'; }
+
+static std::unique_ptr<HashDB> open_keeping(std::function<bool(std::span<const uint8_t>)> keep) {
+  return open_cache(Retention::Cache, [&](HashDB *db) {
+    db->write_buffer_size_ = 128 << 10;
+    db->keep_ = keep;
+  });
+}
+
+// Writes no faster than the thread which keeps values, as otherwise some would be lost.
+static void fill_slowly(HashDB *db, uint64_t bytes, uint64_t *n) {
+  for (uint64_t b = 0; b < bytes; b += 256 << 10) {
+    fill(db, 256 << 10, n);
+    Gen *g = first_gen(db);
+    std::unique_lock<std::mutex> lock(g->mutex_);
+    while (g->space() < g->evacuate_ahead_ / 2) {  // bounded by the alarm
+      lock.unlock();
+      usleep(100);
+      lock.lock();
+    }
+  }
+}
+
+static uint64_t skipped(Gen *g) {
+  std::lock_guard<std::mutex> lock(g->mutex_);
+  return g->keep_skipped_;
+}
+
+static void keep_values() {
+  std::atomic<bool> is_over{false};
+  auto db = open_keeping([&](auto v) { return !is_over && is_kept(v); });
+  Gen *g = first_gen(db.get());
+  const uint64_t KEPT = 400, OTHER = 1ull << 40;
+  auto value = [](uint64_t k) { return "K" + std::string(k * 37 % 9000, 'a' + k % 26); };
+  for (uint64_t k = 0; k < KEPT; k++) CHECK(!put(db.get(), OTHER + k, value(k)));
+  CHECK(!put(db.get(), OTHER + KEPT, "lost"));
+  uint64_t n = 0;
+  auto pass = [&](int passes) {
+    for (uint64_t end = g->submitted_ + passes * g->data_size_; g->submitted_ < end;) fill_slowly(db.get(), 1 << 20, &n);
+  };
+  pass(4);
+  CHECK(!skipped(g));
+  for (uint64_t k = 0; k < KEPT; k++) CHECK(has(db.get(), OTHER + k, value(k)));
+  CHECK(get(db.get(), OTHER + KEPT) == 1);
+  // It is not in memory which are kept.
+  CHECK(!db->close());
+  db = open_keeping([&](auto v) { return !is_over && is_kept(v); });
+  g = first_gen(db.get());
+  pass(2);
+  for (uint64_t k = 0; k < KEPT; k += 2) CHECK(has(db.get(), OTHER + k, value(k)));
+  is_over = true;
+  pass(3);
+  for (uint64_t k = 0; k < KEPT; k++) CHECK(get(db.get(), OTHER + k) == 1);
+  CHECK(!db->close());
+}
+
+// If everything is to be kept then there is still space for what is new, and it does not move values without end.
+static void keep_limit() {
+  auto db = open_keeping([](auto) { return true; });
+  Gen *g = first_gen(db.get());
+  uint64_t n = 0;
+  const uint64_t begin = g->submitted_;
+  while (g->submitted_ < begin + 6 * g->data_size_) fill_slowly(db.get(), 1 << 20, &n);
+  usleep(200000);
+  const uint64_t moved = g->evacuated_bytes_, end = g->submitted_;
+  printf("%lu of %lu written were moved\n", moved, end - begin);
+  CHECK(moved > g->data_size_ && moved <= (end - begin) / 2 + g->data_size_ / 4);
+  usleep(200000);
+  CHECK(g->submitted_ == end && g->evacuated_bytes_ == moved);
+  CHECK(!db->close());
+}
+
+// What is there all along is returned once, though it is moved during the scan.
+static void scan_while_moving() {
+  uint64_t n = 0;
+  size_t moved_during = 0;
+  auto db = open_keeping(is_kept);
+  Gen *g = first_gen(db.get());
+  const uint64_t KEPT = 600, KEY = 1ull << 40;
+  auto value = [](uint64_t k) { return "K" + std::to_string(k) + std::string(k * 37 % 9000, 'a' + k % 26); };
+  for (uint64_t k = 0; k < KEPT; k++) {
+    CHECK(!put(db.get(), KEY + k, value(k)));
+    if (k % 4 == 0) fill_slowly(db.get(), g->data_size_ / 300, &n);
+  }
+  for (int i = 0; i < 24; i++) {
+    fill_slowly(db.get(), g->data_size_ / 7 * (i % 5), &n);
+    const uint64_t begin = g->submitted_, before = g->evacuated_bytes_;
+    // At different speeds, so that values are moved before the scan gets to them or after, though always in less than a pass.
+    int step = 0;
+    auto found = scan_all(db.get(), [&] {
+      if (step++ % (1 + i % 3) == 0 && g->submitted_ < begin + g->data_size_ * 3 / 4)
+        fill_slowly(db.get(), i % 4 ? 256 << 10 : 1 << 20, &n);
+    });
+    CHECK(g->submitted_ < begin + g->data_size_);
+    moved_during += g->evacuated_bytes_ > before;
+    for (uint64_t k = 0; k < KEPT; k++) {
+      auto &f = found[KEY + k];
+      if (f != std::vector<std::string>{value(k)})
+        printf("scan %d key %lu found %zu times, get %d, skipped %lu\n", i, k, f.size(), get(db.get(), KEY + k), skipped(g));
+      CHECK(f == std::vector<std::string>{value(k)});
+    }
+  }
+  printf("values were moved during %zu scans\n", moved_during);
+  CHECK(moved_during > 5 && !db->close());
+}
+
+static void scan_and_reinitialize() {
+  auto db = open_cache();
+  uint64_t n = 0;
+  fill(db.get(), 8 << 20, &n);
+  auto scan = db->start_scan();
+  Hits values;
+  CHECK(scan && !db->scan(*scan, values) && values.size());
+  for (auto &v : values) db->free_chunk(v.data);
+  values.clear();
+  CHECK(!db->reinitialize() && db->scan(*scan, values) == 1 && values.empty());
+  CHECK(!put(db.get(), 1, "new"));
+  CHECK(db->scan(*scan, values) == 1 && scan_all(db.get()) == Scanned({{1, {"new"}}}));
+  CHECK(!db->close());
+}
+
 static const std::map<std::string, void (*)()> tests = {
 #define T(_t) {#_t, _t}
     T(random_keys),       T(index_full), T(index_drop_crash), T(index_drop_replacing), T(options_as_fields),    T(multiple_keys), T(value_sizes),  T(async_slices), T(write_copies),
@@ -4084,6 +4268,7 @@ static const std::map<std::string, void (*)()> tests = {
     T(database_keeps), T(database_full), T(database_corrupt), T(database_convert), T(database_concurrently),
     T(database_reinitialize),
     T(read_while_reusing), T(next_without_lock), T(next_while_writing),
+    T(scan_finds_all), T(scan_while_moving), T(scan_and_reinitialize), T(keep_values), T(keep_limit),
 #undef T
 };
 

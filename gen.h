@@ -127,6 +127,22 @@ class SectorWriter {
   std::atomic<uint64_t> &state_;
 };
 
+// See Gen::scan_next().
+struct GenScan {
+  // Where a part of the data ended, and committed_ when it was found what was in use there.
+  struct Part {
+    uint64_t end, committed;
+  };
+  uint64_t epoch{0};
+  uint64_t begin{0};     // these are positions as Gen::submitted_
+  uint64_t position{0};  // the next to look at
+  uint64_t limit{0};     // committed_ at the start, from here on only copies are not new
+  std::vector<Listed> listed;
+  size_t next_listed{0};
+  uint64_t listed_end{0};
+  std::vector<Part> parts;
+};
+
 // A read of a record in progress, see Gen::begin_read().
 struct DataRead {
   Index index;
@@ -244,6 +260,11 @@ class Gen {
   std::condition_variable evacuate_condition_;
   std::thread evacuate_thread_;
   std::atomic<uint64_t> evacuated_bytes_{0};  // moved
+  // For HashDB::keep_ the same thread instead asks about the records in use there, and evacuated_ is how far it is.  Nothing
+  // waits for it.
+  bool keeping_{false};
+  int64_t keep_budget_{0};  // bytes which may be moved
+  uint64_t keep_skipped_{0};  // bytes for which it was too late, whether or not they were to be kept
 
   char *debug_log_{nullptr}, *debug_log_ptr_{nullptr};
 
@@ -328,7 +349,18 @@ class Gen {
   void stop_evacuating();
   void evacuate_main();
   int evacuate_range();
+  template <typename F>
+  void read_listed(const std::vector<Listed> &batch, F &&f);
   void move_listed(const std::vector<Listed> &batch);
+  bool next_batch(uint64_t begin, std::vector<Listed> &batch, uint64_t *end, size_t *next);
+  // For HashDB::keep_.
+  int init_keeping();
+  void keep_main();
+  void keep_range();
+  // For HashDB::scan().  The second returns 0 with at least one value, 1 at the end, -1 on an error.
+  int start_scan(GenScan &scan);
+  int scan_next(GenScan &scan, std::vector<HashDB::Extent> &values);
+  bool is_current(const Data *d);
   template <typename F>
   void foreach_entry(int sector, F &&f);
   void list_records(uint64_t begin, uint64_t end, std::vector<Listed> &listed);

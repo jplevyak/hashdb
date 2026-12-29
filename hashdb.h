@@ -125,6 +125,18 @@ class HashDB {
   // int next(uint64_t key, void *old_data, Callback *callback, bool immediate_miss = false); // Deprecated/Unused?
 
   int get_keys(void *old_data, std::vector<uint64_t> &keys);
+
+  // Read all the values, some at a time.  Each which is there from start_scan() until the end is returned once, though
+  // twice if it is moved twice meanwhile, which needs an entire pass of the write position for each.  One which is written,
+  // replaced or removed meanwhile may be returned or not.  A cache can overwrite values before the scan gets to them, and
+  // then these are not returned.  The order is about that of writing.  This reads the values from disk, and does not
+  // refresh them.  Several scans may be in progress, each used by one thread at a time, but none during close().
+  class Scan;
+  std::shared_ptr<Scan> start_scan();  // null on an error
+  // Chunks are free'd with free_chunk(), and get_keys() has their keys.  Returns 0 with at least one, 1 at the end or if
+  // the database was reinitialized, -1 on an error.
+  int scan(Scan &scan, std::vector<Extent> &values);
+
   // Close all slices, after completing outstanding asynchronous operations if the thread pool is not the user's.
   // Returns non-zero if data could not be saved.
   int close();
@@ -152,6 +164,13 @@ class HashDB {
   double refresh_part_ = 0.25;
   // At most this many bytes are written again for each byte written otherwise, so nothing if there are only reads.
   double refresh_limit_ = 1;
+  // Other than for Retention::Database.  If this is set before open() then it is called for each value which is about to be
+  // overwritten, and if it returns true the value is written again.  So all of them are read once more from disk.  It is
+  // called by a thread of the database, and must not use the database.  This is as well as can be done: writes do not wait
+  // for it.  At most keep_limit_ bytes are written again for each byte written otherwise, so with 1 about half of the space
+  // can be kept, and some values are lost if there is more.  Some can be saved up, as for refresh_limit_.
+  std::function<bool(std::span<const uint8_t>)> keep_;
+  double keep_limit_ = 1;
   bool write_adds_ = false;  // write() adds a value, as for Retention::Fifo
   // For Retention::Database, the most of the space for data which may be in use, up to 0.9.  With a part u in use, up to
   // 1 / (1 - u) bytes are written for each byte of new values.

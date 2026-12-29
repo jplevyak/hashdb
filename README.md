@@ -105,6 +105,7 @@ If writing to disk fails, `Async` writes which have already returned may be lost
 ### More operations
 
 - **Several keys for one value:** `write(keys, nkeys, data, len)`. Removing the value removes it for all of its keys, and `get_keys()` lists them. Until `write()` or `remove()` returns, other threads may see the change for only some of the keys.
+- **Reading everything:** `start_scan()` and then `scan()` until it returns 1. Each value which is there all along is returned once, while others go on reading and writing. See the comments in `hashdb.h` for what may be left out.
 - **Reading many keys:** `read(keys, callback)` is the fastest way for one thread to read a lot. It returns immediately, and calls the callback once for each key, from other threads and in any order. The callback must be quick, and must not block or wait for other reads. This uses io_uring on Linux 5.6 or later, and otherwise the thread pool, for example in containers which block io_uring.
 
   ```cpp
@@ -144,6 +145,8 @@ These can also be set as `check_hash_` and `read_only_`. Set these on the `HashD
 | `fill_limit_` | 0.8 | For a database, the most of the space which may be in use. With more, more is written for each new value. |
 | `refresh_part_` | 0.25 | For a cache, the oldest part of the data, in which values are written again if read. With more, values which are read less often are also kept, but more is written. |
 | `refresh_limit_` | 1 | For a cache, the most bytes to write again for each byte written otherwise |
+| `keep_` | none | For a cache, is asked about each value which is about to be overwritten, and those for which it returns true are written again |
+| `keep_limit_` | 1 | For `keep_`, the most bytes to write again for each byte written otherwise |
 | `write_adds_` | `false` | For a cache or database, `write()` adds a value instead of replacing others |
 | `io_uring_threads_` | 4 | Threads for reading many keys, 0 to use the thread pool instead |
 

@@ -238,11 +238,13 @@ int HashDB::open(int options) {
         r = -1;
       }
   }
+  if (keep_ && !hdb->database_ && !hdb->read_only_)
+    for (Gen *g : all) r = r || g->init_keeping();
   if (!r) {
     assert(!hdb->sync_thread_.joinable());
     hdb->exiting_ = 0;
     hdb->sync_thread_ = ThreadPool::thread_create(sync_main, this);
-    if (hdb->database_ && !hdb->read_only_)
+    if (!hdb->read_only_)
       for (Gen *g : all) g->start_evacuating();
     if (io_uring_threads_ > 0) hdb->batch_reader_ = BatchReader::create(hdb);
   }
@@ -648,6 +650,30 @@ int HashDB::remove(void *old_data, WriteCallback callback, SyncMode mode) {
 
   hdb->thread_pool_->add_job((void *(*)(void *))do_remove_job, (void *)&awriter[0]);
   return 0;
+}
+
+class HashDB::Scan {
+ public:
+  std::vector<std::pair<Gen *, GenScan>> gens;
+  size_t current = 0;
+};
+
+std::shared_ptr<HashDB::Scan> HashDB::start_scan() {
+  auto scan = std::make_shared<Scan>();
+  for (Gen *g : all_gens((HDB *)this)) {
+    if (!g->opened_) return nullptr;
+    scan->gens.push_back({g, {}});
+    if (g->start_scan(scan->gens.back().second)) return nullptr;
+  }
+  return scan;
+}
+
+int HashDB::scan(Scan &scan, std::vector<Extent> &values) {
+  for (; scan.current < scan.gens.size(); scan.current++) {
+    auto &[gen, state] = scan.gens[scan.current];
+    if (int r = gen->scan_next(state, values); r != 1) return r;
+  }
+  return 1;
 }
 
 int HashDB::get_keys(void *old_data, std::vector<uint64_t> &keys) {

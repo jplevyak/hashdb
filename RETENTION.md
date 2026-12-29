@@ -151,6 +151,21 @@ This reads keys at random, and writes those which were not found. There are 4 ti
 
 So here it finds a little more, for more writes, and 1/4 is better than 1/2 at both. What is read once by chance is also refreshed, and takes space from others. `Fifo` also does well as what is often read is soon written again after it is lost. The gain is that those values are not lost at all, which matters most if they are expensive to get again.
 
+### Keeping some values
+
+A cache can have values which it promised to keep for a while, though nobody reads them. With `keep_` set, a thread for each generation stays ahead of the write position. It reads the records in use there, as database mode does, and moves those for which the function returns true.
+
+- **Writes do not wait for it.** That is the difference to database mode, and why it needs no reserve and no limit on how full it is. If the thread is too slow then values are lost, as `keep_skipped_` counts. It is 1/8 of the capacity ahead, or 6 write buffers if that is more.
+- **Everything is read once more.** On one NVMe disk with 10KB values this kept all of them at 400MB/s of writes with a capacity of 128MB. At 1GB and full speed writes went from 840MB/s to 390MB/s, and with 1% of the values to be kept half of them were lost in one of two runs. So it should only be set if there is something to keep.
+- **`keep_limit_`** has its own budget, as otherwise a cache with only such values would write them for ever. With the default of 1 about half of the capacity can be kept.
+
+### Reading everything
+
+`scan()` goes from the oldest record to the newest, by the positions in the index, and reads a few MB at a time. Values are moved meanwhile, always from in front of the write position to it, so a value can be come to twice or be gone before it was come to:
+
+- A copy from after the start is returned too, unless the old one was. For each part of the data the scan has the committed position when it read that. If the copy was committed later then the old one was still in use, and was returned.
+- One which is moved twice between two calls can be returned twice, which takes an entire pass of writes in that time.
+
 ## Step 5: database mode
 
 A thread for each `Gen` moves what is in use from in front of the write position. The rest is free.
